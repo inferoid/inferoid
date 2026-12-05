@@ -27,8 +27,34 @@ final class GroundingTests: XCTestCase {
         XCTAssertEqual(dropped, 3)
     }
 
+    func testTitleCaseTitlesAndHeadingsSurvive() {
+        let transcript = "[00:01] Me: Testing the new AirPods microphone with Ron. [00:09] Them: Ron here, the sound is clear."
+        let notes = Notes(title: "AirPods Microphone Test With Ron", summary: "Mehran tested the new AirPods microphone with Ron.",
+                          topics: [Topic(heading: "Microphone Setup Check", points: ["The sound is clear."])],
+                          decisions: [], action_items: [], open_questions: [])
+        let (checked, _) = Grounding.check(notes, transcript: transcript, attendees: ["Mehran"])
+        XCTAssertEqual(checked.title, "AirPods Microphone Test With Ron")
+        XCTAssertEqual(checked.topics.first?.heading, "Microphone Setup Check")
+        // a heading naming something nobody said is still replaced
+        let invented = Notes(title: "Project Phoenix Sync", summary: "", topics: [Topic(heading: "Phoenix Budget", points: ["The sound is clear."])],
+                             decisions: [], action_items: [], open_questions: [])
+        let (checked2, _) = Grounding.check(invented, transcript: transcript, attendees: [])
+        XCTAssertEqual(checked2.title, "Meeting notes")
+        XCTAssertEqual(checked2.topics.first?.heading, "Other points")
+    }
+
     func testShortRecordingThreshold() {
         let line = Line(speaker: "Me", start: 0, end: 2, text: "So today we are talking about different things.")
         XCTAssertLessThan(Grounding.wordCount([line]), Grounding.minWords)
+    }
+}
+
+final class GroundingCalendarWordTests: XCTestCase {
+    func testOnlyRealMonthAndDayNamesPassUnsaid() {
+        let said = "Them: we can start next week."
+        XCTAssertEqual(Grounding.unsupported("We start on Tuesday in March, or Tues.", transcript: said, allowed: []), [])
+        XCTAssertEqual(Grounding.unsupported("We start on Mondays.", transcript: said, allowed: []), [])
+        XCTAssertEqual(Grounding.unsupported("We met Marcus from Sunfire and Junaid.", transcript: said, allowed: []),
+                       ["Marcus", "Sunfire", "Junaid"])
     }
 }

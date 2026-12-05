@@ -21,7 +21,7 @@ final class AssistantIntroTests: XCTestCase {
     func testEmptyBrainInvitesTheUserToAddThings() {
         var profile = AssistantProfile(step: 3)
         let last = AssistantIntro.answer("short, no emojis", profile: &profile)
-        XCTAssertTrue(last.contains("Library"))
+        XCTAssertTrue(last.contains("Brain is empty"))
         XCTAssertEqual(profile.useEmoji, false)
         XCTAssertTrue(profile.systemPromptSection.contains("Never use emojis"))
     }

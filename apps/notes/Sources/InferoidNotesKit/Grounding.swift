@@ -15,7 +15,7 @@ enum Grounding {
     static func shortNotes(_ lines: [Line]) -> Notes {
         Notes(title: "Short recording",
               summary: "Too little was said to write notes (\(wordCount(lines)) words). The transcript is saved.",
-              key_points: [], decisions: [], action_items: [], open_questions: [])
+              decisions: [], action_items: [], open_questions: [])
     }
 
     /// Names in `text` that the transcript never mentions. Only names are checked: speech recognition writes numbers
@@ -23,11 +23,9 @@ enum Grounding {
     /// the notes training set: 0.2% wrongly flagged.
     static func unsupported(_ text: String, transcript: String, allowed: Set<String>) -> [String] {
         let said = Set(tokens(transcript.lowercased()))
-        let months: Set<String> = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-                                   "mon", "tue", "wed", "thu", "fri", "sat", "sun"]
         func known(_ part: String) -> Bool {
-            allowed.contains(part) || said.contains(part) || months.contains(String(part.prefix(3)))
-                || (part.hasSuffix("s") && said.contains(String(part.dropLast())))
+            allowed.contains(part) || said.contains(part) || calendarWords.contains(part)
+                || (part.hasSuffix("s") && (said.contains(String(part.dropLast())) || calendarWords.contains(String(part.dropLast()))))
         }
         var missing: [String] = []
         let words = text.split(whereSeparator: { $0.isWhitespace })
@@ -60,6 +58,12 @@ enum Grounding {
             dropped += list.count - kept.count
             return kept
         }
+        // Points first; headings and the title are checked after (see below).
+        out.topics = notes.topics.compactMap { t in
+            let points = keep(t.points)
+            guard !points.isEmpty else { return nil }
+            return Topic(heading: t.heading, points: points)
+        }
         out.key_points = keep(notes.key_points)
         out.decisions = keep(notes.decisions)
         out.open_questions = keep(notes.open_questions)
@@ -69,9 +73,37 @@ enum Grounding {
             out.summary = "The model's summary mentioned details that are not in the transcript, so it was removed."
             dropped += 1
         }
-        if bad(out.title) { out.title = "Meeting notes" }
+        // Titles and headings are written in Title Case, so every word looks like a name ("Mic Setup Test": "Setup"
+        // was never said). They may also use words from the checked notes themselves and common meeting words.
+        let keptSummary = out.summary == notes.summary ? out.summary : ""
+        let body = ([keptSummary] + out.topics.flatMap(\.points) + out.key_points + out.decisions + out.open_questions
+                    + out.action_items.map(\.task)).joined(separator: " ")
+        let headingWords = allowed.union(tokens(body.lowercased())).union(titleWords)
+        let badHeading = { (s: String) in !unsupported(s, transcript: transcript, allowed: headingWords).isEmpty }
+        out.topics = out.topics.map { Topic(heading: badHeading($0.heading) ? "Other points" : $0.heading, points: $0.points) }
+        if badHeading(out.title) { out.title = "Meeting notes" }
         return (out, dropped)
     }
+
+    /// Words meeting titles and headings use that a speaker rarely says: "Weekly Sync", "Launch Plan Review".
+    static let titleWords: Set<String> = [
+        "meeting", "meetings", "sync", "update", "updates", "review", "reviews", "planning", "plan", "plans", "kickoff",
+        "kick", "off", "discussion", "call", "check", "checkin", "catch", "standup", "stand", "demo", "test", "testing",
+        "intro", "introduction", "overview", "notes", "weekly", "daily", "monthly", "quarterly", "team", "project",
+        "status", "follow", "next", "steps", "new", "first", "setup", "feedback", "brainstorm", "retro",
+        "retrospective", "agenda", "recap", "summary", "session", "workshop", "chat", "conversation", "introductions",
+        "general", "other", "points", "issues", "questions", "options", "progress", "results", "roadmap", "strategy",
+    ]
+
+    /// Month and weekday names and their usual short forms. Speech recognition writes dates as words the notes
+    /// then capitalise ("March", "Tues"), so these always count as said. Whole words only: a prefix match let any
+    /// name starting like one through ("Marcus", "Sunfire", "Junaid").
+    static let calendarWords: Set<String> = [
+        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
+    ]
 
     private static func tokens(_ s: String) -> [String] {
         s.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }).map(String.init)

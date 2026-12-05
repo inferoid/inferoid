@@ -7,11 +7,12 @@ import SwiftUI
 /// The sections the notes model always writes. The template changes how they are shown, named and ordered;
 /// it never changes what the model is asked to write, so it cannot break the model.
 enum NoteSection: String, CaseIterable, Codable, Identifiable {
-    case summary, keyPoints, decisions, actionItems, openQuestions
+    case summary, topics, keyPoints, decisions, actionItems, openQuestions
     var id: String { rawValue }
     var defaultName: String {
         switch self {
         case .summary: return "Summary"
+        case .topics: return "Topics"
         case .keyPoints: return "Key points"
         case .decisions: return "Decisions"
         case .actionItems: return "Action items"
@@ -32,9 +33,15 @@ struct NoteLayout: Codable, Equatable {
         return custom.isEmpty ? s.defaultName : custom
     }
 
-    /// Sections to show, in order. Sections added in a later app version are appended.
+    /// Sections to show, in order. A section added in a later app version goes after the section it follows
+    /// by default, so a saved layout gets topics under the summary, not at the end.
     var visible: [NoteSection] {
-        (order + NoteSection.allCases.filter { !order.contains($0) }).filter { !hidden.contains($0) }
+        var all = order
+        for (i, s) in NoteSection.allCases.enumerated() where !all.contains(s) {
+            let before = NoteSection.allCases[..<i].last { all.contains($0) }
+            all.insert(s, at: before.flatMap { all.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
+        }
+        return all.filter { !hidden.contains($0) }
     }
 
     /// The saved layout (readable from any thread).
@@ -72,9 +79,40 @@ final class Prefs: ObservableObject {
         }
         return old
     }
+    /// Names and terms the notes should spell right ("pre-seed", "Acme", a colleague's name). Kept in the vault.
+    nonisolated static let glossaryLimit = 600
+    nonisolated static var glossaryFile: URL { InferoidPaths.support.appendingPathComponent("glossary.txt") }
+    @Published var glossary = (try? String(contentsOf: Prefs.glossaryFile, encoding: .utf8)) ?? "" {
+        didSet {
+            if glossary.count > Prefs.glossaryLimit { glossary = String(glossary.prefix(Prefs.glossaryLimit)) }
+            try? FileManager.default.createDirectory(at: InferoidPaths.support, withIntermediateDirectories: true)
+            try? glossary.write(to: Prefs.glossaryFile, atomically: true, encoding: .utf8)
+        }
+    }
+
+    /// Glossary terms as sent to the model: one per line or comma-separated, trimmed, no repeats.
+    nonisolated static var glossaryNow: [String] {
+        glossaryTerms((try? String(contentsOf: glossaryFile, encoding: .utf8)) ?? "")
+    }
+
+    nonisolated static func glossaryTerms(_ text: String) -> [String] {
+        var seen = Set<String>()
+        return String(text.prefix(glossaryLimit))
+            .split(whereSeparator: { $0.isNewline || $0 == "," || $0 == ";" })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+    }
+
+    /// The microphone picked in the meeting view (device UID); nil = the Mac's default input.
+    @Published var micDeviceUID: String? = UserDefaults.standard.string(forKey: "micDeviceUID") {
+        didSet { UserDefaults.standard.set(micDeviceUID, forKey: "micDeviceUID") }
+    }
+
     @Published var layout = NoteLayout.current {
         didSet { UserDefaults.standard.set(try? JSONEncoder().encode(layout), forKey: "noteLayout") }
     }
+    /// The Settings tab to show; "Send Feedback…" in the Help menu opens the Feedback tab.
+    @Published var settingsTab = "instructions"
     @Published var askFeedback = UserDefaults.standard.object(forKey: "askFeedback") as? Bool ?? true {
         didSet { UserDefaults.standard.set(askFeedback, forKey: "askFeedback") }
     }
@@ -110,6 +148,20 @@ enum FeedbackSender {
         URL(string: UserDefaults.standard.string(forKey: "feedbackURL") ?? "https://console.inferoid.com/forge/api/v1/feedback")!
     }
     static var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev" }
+    /// The server keeps at most this many characters of a comment.
+    static let commentLimit = 280
+
+    /// A new-issue page on the public repo with the app version filled in. The user reviews and submits it.
+    static func githubIssue(comment: String) -> URL {
+        let line = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        var c = URLComponents(string: "https://github.com/inferoid/inferoid/issues/new")!
+        c.queryItems = [
+            URLQueryItem(name: "title", value: line.isEmpty ? "Feedback" : String(line.prefix(80))),
+            URLQueryItem(name: "body", value: (line.isEmpty ? "" : line + "\n\n") + "Inferoid \(appVersion), macOS "
+                         + ProcessInfo.processInfo.operatingSystemVersionString),
+        ]
+        return c.url!
+    }
 
     /// Ratings that could not be sent yet (offline, or the server was down). Kept on this Mac until they go out.
     static var outbox: URL {
@@ -258,16 +310,18 @@ struct FeedbackBar: View {
 // MARK: - Settings window (⌘,)
 
 public struct SettingsView: View {
+    @ObservedObject private var prefs = Prefs.shared
     public init() {}
 
     public var body: some View {
-        TabView {
-            InstructionsSettings().tabItem { Label("Instructions", systemImage: "text.bubble") }
-            TemplateSettings().tabItem { Label("Note template", systemImage: "list.bullet.rectangle") }
-            AudioSettings().tabItem { Label("Audio", systemImage: "waveform") }
-            FeedbackSettings().tabItem { Label("Feedback", systemImage: "hand.thumbsup") }
-            PrivacySettings().tabItem { Label("Privacy", systemImage: "lock") }
-            ResearchSettings().tabItem { Label("Page Search", systemImage: "magnifyingglass") }
+        TabView(selection: $prefs.settingsTab) {
+            InstructionsSettings().tabItem { Label("Instructions", systemImage: "text.bubble") }.tag("instructions")
+            GlossarySettings().tabItem { Label("Glossary", systemImage: "character.book.closed") }.tag("glossary")
+            TemplateSettings().tabItem { Label("Note template", systemImage: "list.bullet.rectangle") }.tag("template")
+            AudioSettings().tabItem { Label("Audio", systemImage: "waveform") }.tag("audio")
+            FeedbackSettings().tabItem { Label("Feedback", systemImage: "hand.thumbsup") }.tag("feedback")
+            PrivacySettings().tabItem { Label("Privacy", systemImage: "lock") }.tag("privacy")
+            ResearchSettings().tabItem { Label("Internet", systemImage: "network") }.tag("research")
         }
         .frame(width: 560, height: 460)
     }
@@ -352,6 +406,30 @@ struct InstructionsSettings: View {
     }
 }
 
+struct GlossarySettings: View {
+    @ObservedObject var prefs = Prefs.shared
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Words your notes should spell right").font(.headline)
+            Text("Names, companies, products and jargon from your meetings. Speech recognition can mishear them "
+                 + "(\"pre C\" for \"pre-seed\"); the notes use your spelling. One per line or separated by commas.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $prefs.glossary)
+                .font(.body)
+                .frame(minHeight: 160)
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
+            HStack {
+                Label("Stays on this Mac, in your encrypted vault.", systemImage: "lock")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(Prefs.glossaryTerms(prefs.glossary).count) terms · \(prefs.glossary.count)/\(Prefs.glossaryLimit)")
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+        .padding(20)
+    }
+}
+
 struct TemplateSettings: View {
     @EnvironmentObject var rec: Recorder
     @ObservedObject var prefs = Prefs.shared
@@ -401,17 +479,52 @@ struct TemplateSettings: View {
 }
 
 struct FeedbackSettings: View {
+    @EnvironmentObject var rec: Recorder
     @ObservedObject var prefs = Prefs.shared
     @State private var waiting = FeedbackSender.pending().count
     @State private var sending = false
+    @State private var up = false
+    @State private var aboutNotes = false
+    @State private var aboutApp = false
+    @State private var comment = ""
+    @State private var sent: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Text("Tell us anything").font(.headline)
+            HStack {
+                Picker("", selection: $up) {
+                    Label("Something's wrong", systemImage: "hand.thumbsdown").tag(false)
+                    Label("I like it", systemImage: "hand.thumbsup").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 280)
+                Toggle("The notes", isOn: $aboutNotes)
+                Toggle("The app", isOn: $aboutApp)
+            }
+            .toggleStyle(.checkbox)
+            TextField("What happened, or what would make Inferoid better? (\(FeedbackSender.commentLimit) characters)",
+                      text: $comment, axis: .vertical)
+                .lineLimit(3...5).textFieldStyle(.roundedBorder)
+                .onChange(of: comment) { _, text in
+                    if text.count > FeedbackSender.commentLimit { comment = String(text.prefix(FeedbackSender.commentLimit)) }
+                }
+            HStack {
+                Text(sent ?? "Sent: your choice, the boxes you tick and your line. No audio, no transcript, no notes, no account.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Report on GitHub") { NSWorkspace.shared.open(FeedbackSender.githubIssue(comment: comment)) }
+                    .help("Opens a pre-filled public issue in your browser. You review it and submit it yourself.")
+                Button("Send") { send() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !up)
+            }
+            Divider()
             Toggle("Ask how the notes were after each call", isOn: $prefs.askFeedback).toggleStyle(.checkbox)
             Text("A thumbs up or down, which part went wrong (the notes or the app) and one optional line. "
                  + "No audio, no transcript, no account. The notes themselves are sent only when you tick that box.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text("Every rating is also saved next to its meeting as feedback.json.").font(.caption).foregroundStyle(.secondary)
+                .onAppear { waiting = FeedbackSender.pending().count }
             if waiting > 0 {
                 HStack {
                     Text("\(waiting) rating\(waiting == 1 ? "" : "s") waiting to send").font(.caption)
@@ -429,5 +542,19 @@ struct FeedbackSettings: View {
             Spacer()
         }
         .padding(20)
+    }
+
+    private func send() {
+        let item = Feedback(app_version: FeedbackSender.appVersion, model: Summarizer.displayName(rec.model),
+                            template: "general-feedback", rating: up ? "up" : "down",
+                            notes_bad: !up && aboutNotes, app_bad: !up && aboutApp,
+                            comment: String(comment.trimmingCharacters(in: .whitespacesAndNewlines).prefix(FeedbackSender.commentLimit)))
+        sent = "Sending…"
+        Task {
+            let ok = await FeedbackSender.submit(item, folder: nil)
+            sent = ok ? "Thanks, sent." : "Thanks. Saved on this Mac; it will be sent when Inferoid can be reached."
+            if ok { comment = ""; aboutNotes = false; aboutApp = false }
+            waiting = FeedbackSender.pending().count
+        }
     }
 }

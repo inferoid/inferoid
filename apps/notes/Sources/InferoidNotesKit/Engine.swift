@@ -42,15 +42,48 @@ func transcriptText(_ lines: [Line]) -> String {
 
 // MARK: - Notes
 
-struct ActionItem: Codable, Hashable { var task: String; var owner: String; var due: String }
+public struct ActionItem: Codable, Hashable, Sendable {
+    public var task: String
+    public var owner: String
+    public var due: String
+    public init(task: String, owner: String = "", due: String = "") { self.task = task; self.owner = owner; self.due = due }
+}
 
-struct Notes: Codable, Hashable {
-    var title: String
-    var summary: String
-    var key_points: [String]
-    var decisions: [String]
-    var action_items: [ActionItem]
-    var open_questions: [String]
+/// One subject discussed in the meeting, with what was said about it.
+public struct Topic: Codable, Hashable, Sendable {
+    public var heading: String
+    public var points: [String]
+    public init(heading: String, points: [String] = []) { self.heading = heading; self.points = points }
+}
+
+public struct Notes: Codable, Hashable, Sendable {
+    public var title: String
+    public var summary: String
+    /// The notes body: one section per subject, in the order discussed. Notes written before topics have none.
+    public var topics: [Topic]
+    /// Older notes (and their notes.json) keep a flat list here; new notes leave it empty.
+    public var key_points: [String]
+    public var decisions: [String]
+    public var action_items: [ActionItem]
+    public var open_questions: [String]
+    public init(title: String = "", summary: String = "", topics: [Topic] = [], key_points: [String] = [], decisions: [String] = [], action_items: [ActionItem] = [], open_questions: [String] = []) {
+        self.title = title; self.summary = summary; self.topics = topics; self.key_points = key_points; self.decisions = decisions; self.action_items = action_items; self.open_questions = open_questions
+    }
+
+    private enum CodingKeys: String, CodingKey { case title, summary, topics, key_points, decisions, action_items, open_questions }
+
+    /// Every field is optional when reading, so old notes.json files (no topics) and model replies that skip a
+    /// section still load.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        topics = try c.decodeIfPresent([Topic].self, forKey: .topics) ?? []
+        key_points = try c.decodeIfPresent([String].self, forKey: .key_points) ?? []
+        decisions = try c.decodeIfPresent([String].self, forKey: .decisions) ?? []
+        action_items = try c.decodeIfPresent([ActionItem].self, forKey: .action_items) ?? []
+        open_questions = try c.decodeIfPresent([String].self, forKey: .open_questions) ?? []
+    }
 }
 
 enum Template: String, CaseIterable, Identifiable, Codable {
@@ -69,11 +102,11 @@ enum Template: String, CaseIterable, Identifiable, Codable {
         case .general:
             return "This is a general business meeting."
         case .investor:
-            return "This is a meeting with an investor. In key_points, capture the investor's questions, concerns, signals of interest, and anything they asked to see next."
+            return "This is a meeting with an investor. In topics, capture the investor's questions, concerns, signals of interest, and anything they asked to see next."
         case .customer:
-            return "This is a customer call. In key_points, capture the customer's problems, current tools, budget, timeline, decision process, and objections, in their words where possible."
+            return "This is a customer call. In topics, capture the customer's problems, current tools, budget, timeline, decision process, and objections, in their words where possible."
         case .oneOnOne:
-            return "This is a 1:1 meeting. In key_points, capture updates, blockers, feedback given, and support requested."
+            return "This is a 1:1 meeting. In topics, capture updates, blockers, feedback given, and support requested."
         }
     }
 }
@@ -92,23 +125,25 @@ enum Summarizer {
         URL(string: "http://127.0.0.1:\(config.port ?? 8090)")!
     }
 
+    /// The built-in notes prompt, used when the installed model pack has no prompt of its own. Tuned prompts ship in
+    /// the model pack (`inferoid_notes.json`, see `NotesPrompt`), next to the weights they were tuned for.
     static let system = """
     You write meeting notes from a transcript. "Me" is the person who recorded the meeting; "Them" or a calendar attendee name is everyone else on the call.
     Rules:
     - Use only facts stated in the transcript. Never invent names, numbers, dates, or commitments.
     - The transcript comes from speech recognition and may contain misheard words; prefer the most plausible reading.
-    - summary: 2-4 sentences on what the meeting was about and where it ended.
-    - key_points: the most important specific points, each one sentence.
-    - decisions: things both sides agreed on. Empty list if none.
-    - action_items: concrete next steps. owner is "Me", a listed attendee name, "Them", or "" if unclear. Use attendee names exactly as provided when the transcript supports it. due is the date or time said in the meeting, or "".
-    - open_questions: questions raised and not answered.
     - title: 3-8 words.
+    - summary: 1-2 sentences on what the meeting was about and where it ended.
+    - topics: one per subject discussed, in order. heading: a few words naming it. points: the specific things said about it.
+    - decisions: things both sides agreed on. Empty list if none.
+    - action_items: concrete next steps. owner is "Me", a listed attendee name, "Them", or "" if unclear. due is the date or time said in the meeting, or "".
+    - open_questions: questions raised and not answered.
     Return only JSON matching the schema.
     """
 
     static let schemaHint = """
     Reply with one JSON object and nothing else, in this shape:
-    {"title": "...", "summary": "...", "key_points": ["..."], "decisions": ["..."], \
+    {"title": "...", "summary": "...", "topics": [{"heading": "...", "points": ["..."]}], "decisions": ["..."], \
     "action_items": [{"task": "...", "owner": "...", "due": "..."}], "open_questions": ["..."]}
     """
 
@@ -117,7 +152,11 @@ enum Summarizer {
         "properties": [
             "title": ["type": "string"],
             "summary": ["type": "string"],
-            "key_points": ["type": "array", "items": ["type": "string"]],
+            "topics": ["type": "array", "items": [
+                "type": "object",
+                "properties": ["heading": ["type": "string"], "points": ["type": "array", "items": ["type": "string"]]],
+                "required": ["heading", "points"],
+            ]],
             "decisions": ["type": "array", "items": ["type": "string"]],
             "action_items": ["type": "array", "items": [
                 "type": "object",
@@ -126,7 +165,7 @@ enum Summarizer {
             ]],
             "open_questions": ["type": "array", "items": ["type": "string"]],
         ],
-        "required": ["title", "summary", "key_points", "decisions", "action_items", "open_questions"],
+        "required": ["title", "summary", "topics", "decisions", "action_items", "open_questions"],
     ]
 
     struct Result { var notes: Notes; var seconds: Double; var promptTokens: Int; var outputTokens: Int; var raw: String }
@@ -193,6 +232,12 @@ enum Summarizer {
         return body
     }
 
+    /// Tells the model how the user spells the names and terms in their meetings.
+    static func glossaryLine(_ terms: [String]) -> String {
+        terms.isEmpty ? "" : "\nThe user's glossary: " + terms.joined(separator: ", ")
+            + ". When the transcript means one of these (even misheard, e.g. split into other words), write it exactly as spelled here."
+    }
+
     /// The first {...} object in a reply (tolerates code fences or text around it).
     static func extractJSON(_ text: String) -> String {
         guard let a = text.firstIndex(of: "{"), let b = text.lastIndex(of: "}"), a < b else { return text }
@@ -200,14 +245,14 @@ enum Summarizer {
     }
 
     static func run(transcript: String, template: Template, model: String, context: Int = 32768,
-                    attendeeNames: [String] = [], instructions: String = "",
+                    attendeeNames: [String] = [], instructions: String = "", meName: String = "", glossary: [String] = [],
                     onText: (@Sendable (String) -> Void)? = nil) async throws -> Result {
         var tries = 0
         while true {
             do {
                 return try await stream(transcript: transcript, template: template, model: model, context: context,
                                         attendeeNames: attendeeNames, constrained: !model.hasPrefix("mlx:") && !model.hasPrefix("llama:") && !model.hasPrefix("inkling:"), maxTokens: nil,
-                                        instructions: instructions, onText: onText)
+                                        instructions: instructions, meName: meName, glossary: glossary, onText: onText)
             } catch let error as NSError where error.localizedDescription.contains("not valid JSON") && tries < 2 {
                 // The model broke the JSON. Try again (up to 3 in all); the transcript is cached, so this costs only the writing.
                 tries += 1
@@ -216,7 +261,7 @@ enum Summarizer {
                 // Some Ollama builds lack the grammar library for some engines; ask for the same JSON in the prompt instead.
                 return try await stream(transcript: transcript, template: template, model: model, context: context,
                                         attendeeNames: attendeeNames, constrained: false, maxTokens: nil,
-                                        instructions: instructions, onText: onText)
+                                        instructions: instructions, meName: meName, glossary: glossary, onText: onText)
             }
         }
     }
@@ -224,9 +269,9 @@ enum Summarizer {
     /// Reads the transcript so far without writing notes (1 output token), so the server caches it.
     /// At the end of the meeting only the last minute is still unread.
     static func prefill(transcript: String, template: Template, model: String, context: Int = 32768,
-                        attendeeNames: [String] = [], instructions: String = "") async {
+                        attendeeNames: [String] = [], instructions: String = "", meName: String = "", glossary: [String] = []) async {
         _ = try? await stream(transcript: transcript, template: template, model: model, context: context,
-                              attendeeNames: attendeeNames, constrained: false, maxTokens: 1, instructions: instructions,
+                              attendeeNames: attendeeNames, constrained: false, maxTokens: 1, instructions: instructions, meName: meName, glossary: glossary,
                               onText: nil, prefillOnly: true)
     }
 
@@ -277,17 +322,20 @@ enum Summarizer {
 
     private static func stream(transcript: String, template: Template, model: String, context: Int,
                                attendeeNames: [String], constrained: Bool,
-                               maxTokens: Int?, instructions: String = "", onText: (@Sendable (String) -> Void)?,
+                               maxTokens: Int?, instructions: String = "", meName: String = "", glossary: [String] = [], onText: (@Sendable (String) -> Void)?,
                                prefillOnly: Bool = false) async throws -> Result {
         // The user's instructions go in the same slot as the meeting-type guidance the model was trained with;
         // the output sections never change (the note template only changes how they are shown).
         let attendees = attendeeNames.isEmpty ? "" : "\nAttendees on the calendar event: " + attendeeNames.joined(separator: ", ") + ". Use these names for action-item owners when appropriate."
-        let sys = system + "\n" + template.guidance + attendees + (instructions.isEmpty ? "" : " " + instructions) + "\n" + schemaHint
+        let me = meName.isEmpty ? "" : "\n\"Me\" is \(meName)."
+            + Summarizer.glossaryLine(glossary)
+        let prompt = NotesPrompt.for(model: model)
+        let sys = prompt.system + "\n" + template.guidance + me + attendees + (instructions.isEmpty ? "" : " " + instructions) + "\n" + prompt.hint
         let user = "Transcript:\n" + (prefillOnly && model.hasPrefix("mlx:") ? transcript + "\n" : transcript)
         let r = try await send(system: sys, user: user, model: model, context: context, format: constrained ? schema : nil,
                                maxTokens: maxTokens ?? 4000, open: prefillOnly, onText: onText)
         if maxTokens != nil {
-            return Result(notes: Notes(title: "", summary: "", key_points: [], decisions: [], action_items: [], open_questions: []),
+            return Result(notes: Notes(),
                           seconds: r.seconds, promptTokens: r.promptTokens, outputTokens: r.outputTokens, raw: r.content)
         }
         let json = extractJSON(r.content)
@@ -464,11 +512,58 @@ enum Summarizer {
     }
 }
 
+// MARK: - The notes prompt
+
+/// The notes prompt for a model. A model pack can carry its own, tuned for its weights, in `inferoid_notes.json`:
+/// `{"version": "...", "system": "...", "hint": "..."}` ("hint" optional). Without one the built-in prompt is used.
+struct NotesPrompt: Decodable, Equatable {
+    static let fileName = "inferoid_notes.json"
+    static let builtIn = NotesPrompt(version: "built-in", system: Summarizer.system, hint: Summarizer.schemaHint)
+
+    var version: String
+    var system: String
+    var hint: String
+
+    init(version: String, system: String, hint: String) { self.version = version; self.system = system; self.hint = hint }
+
+    private enum CodingKeys: String, CodingKey { case version, system, hint }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? "pack"
+        system = try c.decode(String.self, forKey: .system)
+        hint = try c.decodeIfPresent(String.self, forKey: .hint) ?? Summarizer.schemaHint
+    }
+
+    /// The folder holding a model's files: "inkling:<dir>" and "mlx:<dir>" name it; "llama:<file.gguf>" sits in it.
+    static func modelFolder(_ model: String) -> URL? {
+        guard let colon = model.firstIndex(of: ":") else { return nil }
+        let kind = model[..<colon], path = String(model[model.index(after: colon)...])
+        guard path.hasPrefix("/") else { return nil }
+        switch kind {
+        case "inkling", "mlx": return URL(fileURLWithPath: path, isDirectory: true)
+        case "llama": return URL(fileURLWithPath: path).deletingLastPathComponent()
+        default: return nil
+        }
+    }
+
+    static func load(from folder: URL) -> NotesPrompt? {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(fileName)),
+              let prompt = try? JSONDecoder().decode(NotesPrompt.self, from: data),
+              !prompt.system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return prompt
+    }
+
+    static func `for`(model: String) -> NotesPrompt {
+        modelFolder(model).flatMap(load(from:)) ?? builtIn
+    }
+}
+
 // MARK: - Notes as they are written
 
 private struct PartialAction: Decodable { var task: String?; var owner: String?; var due: String? }
+private struct PartialTopic: Decodable { var heading: String?; var points: [String]? }
 private struct PartialNotes: Decodable {
-    var title: String?; var summary: String?; var key_points: [String]?; var decisions: [String]?
+    var title: String?; var summary: String?; var topics: [PartialTopic]?; var key_points: [String]?; var decisions: [String]?
     var action_items: [PartialAction]?; var open_questions: [String]?
 }
 
@@ -510,7 +605,9 @@ func partialNotes(_ text: String) -> Notes? {
     if out.last == ":" { out.append(contentsOf: "null") }
     for open in stack.reversed() { out.append(open == "{" ? "}" : "]") }
     guard let p = try? JSONDecoder().decode(PartialNotes.self, from: Data(String(out).utf8)) else { return nil }
-    return Notes(title: p.title ?? "", summary: p.summary ?? "", key_points: p.key_points ?? [], decisions: p.decisions ?? [],
+    return Notes(title: p.title ?? "", summary: p.summary ?? "",
+                 topics: (p.topics ?? []).map { Topic(heading: $0.heading ?? "", points: $0.points ?? []) },
+                 key_points: p.key_points ?? [], decisions: p.decisions ?? [],
                  action_items: (p.action_items ?? []).map { ActionItem(task: $0.task ?? "", owner: $0.owner ?? "", due: $0.due ?? "") },
                  open_questions: p.open_questions ?? [])
 }
@@ -525,7 +622,12 @@ func notesMarkdown(_ n: Notes, layout: NoteLayout = .current, attendeeNames: [St
         case .summary:
             // The default layout keeps the summary as a plain paragraph under the title, as before.
             md += layout.name(.summary) == NoteSection.summary.defaultName ? "\n\(n.summary)\n" : "\n## \(layout.name(.summary))\n\(n.summary)\n"
-        case .keyPoints: md += "\n## \(layout.name(s))\n" + list(n.key_points)
+        case .topics:
+            // Each topic is its own section, named by the model; the template only decides where they go.
+            for t in n.topics where !t.heading.isEmpty || !t.points.isEmpty {
+                md += "\n## \(t.heading.isEmpty ? "Notes" : t.heading)\n" + list(t.points)
+            }
+        case .keyPoints: if !n.key_points.isEmpty { md += "\n## \(layout.name(s))\n" + list(n.key_points) }
         case .decisions: md += "\n## \(layout.name(s))\n" + list(n.decisions)
         case .actionItems:
             md += "\n## \(layout.name(s))\n"
@@ -622,6 +724,105 @@ enum Store {
         let updated = text.replacingOccurrences(of: "] \(oldName):**", with: "] \(cleanName):**")
         try updated.write(to: url, atomically: true, encoding: .utf8)
         return updated
+    }
+
+    /// Saves notes the user edited. notes.md is what chat, search and "Send to" read; notes.json keeps the
+    /// model's original version, and meta.json records when the notes were last edited by hand.
+    static func saveNotes(_ text: String, in folder: URL) throws {
+        try text.write(to: folder.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+        let metaURL = folder.appendingPathComponent("meta.json")
+        var meta = ((try? Data(contentsOf: metaURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+        meta["notes_edited"] = ISO8601DateFormatter().string(from: Date())
+        try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]).write(to: metaURL)
+    }
+
+    /// Trimmed, non-empty, single-line names, first spelling kept, at most 80 characters each.
+    static func cleanNames(_ names: [String]) -> [String] {
+        var seen = Set<String>()
+        return names.compactMap { raw -> String? in
+            let name = String(raw.components(separatedBy: .newlines).joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            guard !name.isEmpty, name != "Me", seen.insert(name.lowercased()).inserted else { return nil }
+            return name
+        }
+    }
+
+    /// The transcript label for everyone on the other side: their name when there is exactly one, else "Them".
+    static func otherLabel(for attendees: [String]) -> String { attendees.count == 1 ? attendees[0] : "Them" }
+
+    static func attendees(in folder: URL) -> [String] {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("meta.json")),
+              let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        return meta["attendees"] as? [String] ?? []
+    }
+
+    /// Saves who was in a meeting: meta.json, the "Attendees:" line in notes.md, and the other side's transcript
+    /// label when it is a single person. Returns the updated transcript.
+    @discardableResult
+    static func setAttendees(_ names: [String], in folder: URL, meName: String? = nil) throws -> String {
+        let names = cleanNames(names)
+        let metaURL = folder.appendingPathComponent("meta.json")
+        var meta = ((try? Data(contentsOf: metaURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+        if names.isEmpty { meta.removeValue(forKey: "attendees") } else { meta["attendees"] = names }
+        try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]).write(to: metaURL)
+
+        let transcriptURL = folder.appendingPathComponent("transcript.md")
+        var transcript = (try? String(contentsOf: transcriptURL, encoding: .utf8)) ?? ""
+        let others = speakers(in: transcript).subtracting(["Me"])
+
+        // The notes say "Them" (or the old name) where the transcript did: use the names the user gave.
+        let notesURL = folder.appendingPathComponent("notes.md")
+        if let notes = try? String(contentsOf: notesURL, encoding: .utf8) {
+            var named = withAttendeesLine(notes, names)
+            let oldOther = others.count == 1 ? others.first! : "Them"
+            named = renamingSpeaker(named, from: oldOther, to: otherLabel(for: names))
+            if let meName { named = renamingSpeaker(named, from: "Me", to: meName) }
+            try named.write(to: notesURL, atomically: true, encoding: .utf8)
+        }
+
+        if others.count == 1, let old = others.first, old != otherLabel(for: names) {
+            transcript = try renameSpeaker(in: folder, from: old, to: otherLabel(for: names))
+        }
+        return transcript
+    }
+
+    /// Notes text with a speaker label ("Them", "Me", or an earlier name) replaced by a name, as a whole word and
+    /// in the possessive ("Them's platform" becomes "Isaac's platform"). Lowercase "me" in a sentence is left alone.
+    static func renamingSpeaker(_ notes: String, from old: String, to new: String) -> String {
+        let new = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !old.isEmpty, !new.isEmpty, old != new,
+              let regex = try? NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: old) + "(?![\\p{L}\\p{N}])")
+        else { return notes }
+        let template = NSRegularExpression.escapedTemplate(for: new)
+        return notes.components(separatedBy: "\n").map { line in
+            line.hasPrefix("Attendees: ") ? line
+                : regex.stringByReplacingMatches(in: line, range: NSRange(line.startIndex..., in: line), withTemplate: template)
+        }.joined(separator: "\n")
+    }
+
+    /// notes.md with its "Attendees:" line (under the title) replaced, added or removed.
+    static func withAttendeesLine(_ notes: String, _ names: [String]) -> String {
+        var lines = notes.components(separatedBy: "\n")
+        let line = "Attendees: " + names.joined(separator: ", ")
+        if let i = lines.prefix(4).firstIndex(where: { $0.hasPrefix("Attendees: ") }) {
+            if names.isEmpty {
+                lines.remove(at: i)
+                if i > 0, i < lines.count, lines[i - 1].isEmpty, lines[i].isEmpty { lines.remove(at: i) }
+            } else { lines[i] = line }
+        } else if !names.isEmpty, lines.first?.hasPrefix("# ") == true {
+            lines.insert(contentsOf: ["", line], at: 1)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Speaker labels used in a saved transcript ("**[01:02] Name:** text").
+    static func speakers(in transcript: String) -> Set<String> {
+        var out = Set<String>()
+        for line in transcript.split(separator: "\n") where line.hasPrefix("**[") {
+            guard let close = line.range(of: "] "), let end = line.range(of: ":**", range: close.upperBound..<line.endIndex) else { continue }
+            out.insert(String(line[close.upperBound..<end.lowerBound]))
+        }
+        return out
     }
 }
 

@@ -353,3 +353,42 @@ def test_install_24gb_macs_get_inkling_as_their_one_model(tmp_path, monkeypatch)
     assert not (notes.home() / "inferoid-notes-e4b").exists()
     monkeypatch.setenv("INFEROID_NOTES_GEMMA", "1")
     assert notes.fit_line({"ram_gb": 24}).startswith("inferoid-notes-e4b")
+
+
+def test_fetch_resumes_a_dropped_download(tmp_path, monkeypatch):
+    """A connection that dies halfway is retried with a Range request and the file finishes from where it stopped."""
+    import http.server
+    import threading
+
+    body = bytes(range(256)) * 4096          # 1 MiB
+    seen = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            seen.append(rng)
+            start = int(rng.split("=")[1].rstrip("-")) if rng else 0
+            part = body[start:]
+            self.send_response(206 if rng else 200)
+            self.send_header("Content-Length", str(len(part)))
+            self.end_headers()
+            if len(seen) == 1:                  # first try: send 300 KB, then drop the connection
+                self.wfile.write(part[:300_000])
+                self.wfile.flush()
+                self.connection.shutdown(2)
+                return
+            self.wfile.write(part)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(notes.time, "sleep", lambda s: None)
+    try:
+        path = notes.fetch(f"http://127.0.0.1:{srv.server_port}", "w.bin", tmp_path)
+    finally:
+        srv.shutdown()
+    assert path.read_bytes() == body
+    assert seen[0] is None and seen[1] == "bytes=300000-"
+    assert not (tmp_path / "w.bin.part").exists()

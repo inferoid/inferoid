@@ -13,6 +13,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -88,26 +90,52 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def fetch(src: str, name: str, dest: Path) -> Path:
-    """Copy `name` from a folder, or download it from a base URL, into `dest` (skips a file already there)."""
+def fetch(src: str, name: str, dest: Path, attempts: int = 6) -> Path:
+    """Copy `name` from a folder, or download it from a base URL, into `dest` (skips a file already there).
+    Downloads survive a dropped or stalled connection: up to `attempts` tries, each resuming from the bytes already in
+    the `.part` file (HTTP Range), so a timeout halfway through a 4.6 GB file does not start it over."""
     dest.mkdir(parents=True, exist_ok=True)
     target = dest / name
     if target.exists():
         return target
     tmp = target.with_suffix(target.suffix + ".part")
-    if src.startswith(("http://", "https://")):
-        with urllib.request.urlopen(src.rstrip("/") + "/" + name, timeout=60) as resp, tmp.open("wb") as f:
-            total, done, shown = int(resp.headers.get("Content-Length") or 0), 0, -1
-            while block := resp.read(1 << 20):
-                f.write(block)
-                done += len(block)
-                if total > (5 << 20) and sys.stderr.isatty() and (pct := done * 100 // total) != shown:
-                    shown = pct
-                    sys.stderr.write(f"\r    {done / 1e6:.0f} of {total / 1e6:.0f} MB ({pct}%)")
-            if shown >= 0:
-                sys.stderr.write("\n")
-    else:
+    if not src.startswith(("http://", "https://")):
         shutil.copyfile(Path(src).expanduser() / name, tmp)
+        tmp.rename(target)
+        return target
+    url = src.rstrip("/") + "/" + name
+    for attempt in range(attempts):
+        have = tmp.stat().st_size if tmp.exists() else 0
+        req = urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                if have and getattr(resp, "status", 200) != 206:   # server ignored Range: start over
+                    have = 0
+                total = have + int(resp.headers.get("Content-Length") or 0)
+                done, shown = have, -1
+                with tmp.open("ab" if have else "wb") as f:
+                    while block := resp.read(1 << 20):
+                        f.write(block)
+                        done += len(block)
+                        if total > (5 << 20) and sys.stderr.isatty() and (pct := done * 100 // total) != shown:
+                            shown = pct
+                            sys.stderr.write(f"\r    {done / 1e6:.0f} of {total / 1e6:.0f} MB ({pct}%)")
+                if shown >= 0:
+                    sys.stderr.write("\n")
+                if total > have and done < total:   # the server closed early without an error
+                    raise ConnectionError(f"{name}: got {done} of {total} bytes")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and have:   # Range past the end: the .part file is already complete
+                break
+            if exc.code < 500 or attempt == attempts - 1:
+                raise
+        except OSError:                    # timeouts, resets, DNS hiccups
+            if attempt == attempts - 1:
+                raise
+        if sys.stderr.isatty():
+            sys.stderr.write(f"\n    connection dropped; resuming ({attempt + 2} of {attempts})\n")
+        time.sleep(min(30, 2 ** attempt))
     tmp.rename(target)
     return target
 

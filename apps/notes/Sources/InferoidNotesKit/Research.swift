@@ -14,7 +14,11 @@ enum ResearchPrefs {
     static let enabledKey = "research.enabled"
     static let pagesKey = "research.pages"
     static let searxngKey = "research.searxngURL"
-    static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+    /// Off until the user turns it on in Settings > Internet: notes and chat work fully offline.
+    static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? false }
+    static let askKey = "research.askEachTime"
+    /// Show the exact search words and wait for the user's OK before each search. On unless turned off.
+    static var askEachTime: Bool { UserDefaults.standard.object(forKey: askKey) as? Bool ?? true }
     static var pages: Int { max(1, min(10, UserDefaults.standard.object(forKey: pagesKey) as? Int ?? 3)) }
     static var searxngURL: URL? {
         let raw = (UserDefaults.standard.string(forKey: searxngKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -504,6 +508,12 @@ enum Research {
         return q.range(of: world, options: .regularExpression) != nil
     }
 
+    /// The question plainly asks for the internet: a search, weather, news, prices, scores.
+    static func wantsTheWeb(_ question: String) -> Bool {
+        question.range(of: #"(?i)\b(search (the )?(web|internet|online)|web search|google (it|this|that|for)|look (it |this |that )?up online|online|weather|forecast|news|headlines|stock price|exchange rate|scores?)\b"#,
+                       options: .regularExpression) != nil
+    }
+
     /// The reply cites web pages although no search ran for it: the model copied an earlier answer from the thread.
     static func citesWebWithoutSearch(_ answer: String) -> Bool { answer.contains("[Web:") }
 
@@ -523,14 +533,38 @@ enum Research {
 // MARK: - Settings
 
 struct ResearchSettings: View {
-    @AppStorage(ResearchPrefs.enabledKey) private var enabled = true
+    @AppStorage(ResearchPrefs.enabledKey) private var enabled = false
     @AppStorage(ResearchPrefs.pagesKey) private var pages = 3
+    @AppStorage(ResearchPrefs.askKey) private var askEachTime = true
     @AppStorage(ResearchPrefs.searxngKey) private var searxng = ""
     @State private var exaKey = ResearchKeychain.exaKey ?? ""
+    @AppStorage(ModelSandbox.enabledKey) private var sandboxed = true
+    @State private var saved: String?
+    @State private var savedTask: Task<Void, Never>?
+
+    /// Settings save as they change; this says so for a few seconds at the bottom.
+    private func showSaved(_ text: String = "Saved") {
+        saved = text
+        savedTask?.cancel()
+        savedTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { withAnimation { saved = nil } }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Toggle("Look things up online when your records don't have the answer", isOn: $enabled).toggleStyle(.checkbox)
+            Text("Notes and chat run fully on this Mac and need no internet. Internet features are off until you turn them on here.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Toggle("Model sandbox: macOS blocks the AI model from connecting to the internet or reading your files", isOn: $sandboxed)
+                .toggleStyle(.checkbox)
+            Text(sandboxed ? "On: the model runs in a macOS sandbox. It can only answer the app, on this Mac. Takes effect the next time the model starts."
+                           : "Off: the model runs without the sandbox. Turn it back on unless support asked you to test without it.")
+                .font(.caption).foregroundStyle(sandboxed ? Color.secondary : Color.orange).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            Toggle("Web search: look things up online when your records don't have the answer", isOn: $enabled).toggleStyle(.checkbox)
+            Toggle("Ask before each search, showing the exact words that will be sent", isOn: $askEachTime)
+                .toggleStyle(.checkbox).disabled(!enabled).padding(.leading, 20)
             Stepper("Pages to read per search: \(pages)", value: $pages, in: 1...10).disabled(!enabled)
             Text("Searched with Exa first, then your SearXNG server (if set), DuckDuckGo, and Wikipedia. Only the search words go to the search engine, and the pages it finds are read from their own sites. Your meetings, notes and chats never leave this Mac, and questions about your own life are never searched.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -538,11 +572,27 @@ struct ResearchSettings: View {
             TextField("Your SearXNG server (optional), e.g. http://localhost:8888", text: $searxng).disabled(!enabled)
             SecureField("Exa API key (optional, for higher limits)", text: $exaKey)
                 .disabled(!enabled)
-                .onSubmit { ResearchKeychain.setExaKey(exaKey) }
+                .onSubmit { ResearchKeychain.setExaKey(exaKey); showSaved("Saved to your Keychain") }
                 .onDisappear { ResearchKeychain.setExaKey(exaKey) }
             Text("The key is kept in your Keychain.").font(.caption).foregroundStyle(.secondary)
+            Divider()
+            Text("The app itself still goes online only to check for Inferoid and model updates, download a model you pick, and send feedback when you press Send. Updates and downloads carry none of your meetings, notes or chats; feedback includes a meeting's notes only if you tick that box.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Spacer()
+            if let saved {
+                Label(saved, systemImage: "checkmark.circle.fill")
+                    .font(.callout).foregroundStyle(.green).transition(.opacity)
+            }
         }
         .padding(20)
+        .onChange(of: sandboxed) { _, _ in
+            // A running model keeps the old setting: stop it so the next question starts it the new way.
+            if ChatStore.shared.busyThread == nil { ModelManager.shared.stop() }
+            showSaved("Saved. Applies from your next question.")
+        }
+        .onChange(of: enabled) { _, on in showSaved(on ? "Saved. Web search is on." : "Saved. Web search is off.") }
+        .onChange(of: askEachTime) { _, _ in showSaved() }
+        .onChange(of: pages) { _, _ in showSaved() }
+        .onChange(of: searxng) { _, _ in showSaved() }
     }
 }

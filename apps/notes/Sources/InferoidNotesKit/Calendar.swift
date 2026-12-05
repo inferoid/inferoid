@@ -21,16 +21,16 @@ struct MeetingCalendarEvent {
 
 /// Calendar is queried locally through EventKit. Google Calendar events already
 /// appear here when the user has added that account to macOS Calendar.
-enum MeetingCalendar {
+public enum MeetingCalendar {
     /// True once the user has given Inferoid access to their calendars.
-    static var isConnected: Bool {
+    public static var isConnected: Bool {
         let status = EKEventStore.authorizationStatus(for: .event)
         if #available(macOS 14.0, *) { return status == .fullAccess }
         return status.rawValue == 3  // .authorized before macOS 14
     }
 
     /// Asks macOS for calendar access; if it was refused before, opens the Calendars privacy settings instead.
-    static func connect() async -> Bool {
+    public static func connect() async -> Bool {
         let status = EKEventStore.authorizationStatus(for: .event)
         if status == .denied || status == .restricted {
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {

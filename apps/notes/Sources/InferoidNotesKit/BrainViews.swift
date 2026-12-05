@@ -198,21 +198,24 @@ struct BrainOrbitView: View {
         } message: { Text("The Brain forgets what it learned about them. If a future meeting mentions them, they come back as a new person.") }
     }
 
+    /// Two rows: title, view switch and Add person; then the world filters. One row crowded and wrapped on
+    /// laptop-width windows.
     private var orbitHeader: some View {
-        HStack(spacing: 10) {
-            Text("Orbit").font(.title2.weight(.semibold))
-            Picker("View", selection: $mode) {
-                Text("Orbit").tag(OrbitMode.orbit)
-                Text("List").tag(OrbitMode.list)
-                Text("Promises").tag(OrbitMode.promises)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Text("Orbit").font(.title2.weight(.semibold))
+                Picker("View", selection: $mode) {
+                    Text("Orbit").tag(OrbitMode.orbit)
+                    Text("List").tag(OrbitMode.list)
+                    Text("Promises").tag(OrbitMode.promises)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                Spacer(minLength: 8)
+                Button { addingPerson = true } label: { Label("Add person", systemImage: "person.badge.plus") }
             }
-            .pickerStyle(.segmented).frame(width: 210)
-            Spacer(minLength: 8)
             worldFilters
-            Button { addingPerson = true } label: { Label("Add person", systemImage: "person.badge.plus") }
-                .buttonStyle(.borderedProminent)
         }
-        .padding(.horizontal, 24).padding(.vertical, 14)
+        .padding(.horizontal, 24).padding(.vertical, 12)
         .overlay(alignment: .bottom) { Divider() }
     }
 
@@ -1166,6 +1169,9 @@ struct BrainBriefingCard: View {
             let details = dossier?.details.likes.prefix(2).joined(separator: ", ") ?? ""
             if !details.isEmpty { Text("They like: \(details)") }
             Text("Unanswered: Review the source meeting for questions not yet resolved.").foregroundStyle(BrainUI.muted)
+            ForEach(InferoidExtensions.extraBriefingLines(for: BriefingEvent(attendeeNames: event.attendeeNames, attendeeEmails: event.attendeeEmails)), id: \.self) { line in
+                Text(line)
+            }
         }
         .font(.callout)
     }

@@ -164,8 +164,14 @@ final class ModelUpdater: ObservableObject {
     static let manifest = URL(string: "https://raw.githubusercontent.com/inferoid/inferoid/main/models.json")!
     static let manifestKey = "inkling-2-mini-g13"
     /// Installs from before brain.json recorded a revision used the first pack.
-    static let firstRevision = "7a7c673e159f18a6313ab9099e15f85b8e607193"
+    nonisolated static let firstRevision = "7a7c673e159f18a6313ab9099e15f85b8e607193"
     static var log: URL { InferoidPaths.support.appendingPathComponent("Logs/model-update.log") }
+
+    /// An update only moves forward: the published pack must list the installed one in "replaces" (or the installed one
+    /// is the first pack). A Mac on a newer pack than the manifest (a development install) is left alone.
+    nonisolated static func isUpdate(installed: String, published: String, replaces: [String]) -> Bool {
+        installed != published && (installed == firstRevision || replaces.contains(installed))
+    }
 
     var installedRevision: String? {
         guard let data = try? Data(contentsOf: BrainModelConfig.path),
@@ -189,7 +195,9 @@ final class ModelUpdater: ObservableObject {
                 state = .upToDate
                 return
             }
-            state = revision == installed ? .upToDate : .available(entry["name"] as? String ?? "A new model")
+            let replaces = entry["replaces"] as? [String] ?? []
+            state = Self.isUpdate(installed: installed, published: revision, replaces: replaces)
+                ? .available(entry["name"] as? String ?? "A new model") : .upToDate
         } catch {
             state = .failed("Couldn't check for model updates (\(error.localizedDescription)).")
         }

@@ -81,6 +81,9 @@ final class ResearchTests: XCTestCase {
         let raw = "Rethinking matters at every stage [Web: Key Insights], [Web: SparkNotes].\n\n[Web: Learning to unlearn]"
         XCTAssertEqual(MessageRow.withoutCitations(raw), "Rethinking matters at every stage.")
         XCTAssertEqual(MessageRow.withoutCitations("Dana owes the deck [Meeting: Q1 sync, 2026-11-14]."), "Dana owes the deck.")
+        XCTAssertEqual(MessageRow.withoutCitations("You think in bets — [Library: Thinking in Bets], [Library: Think Again] — and care."), "You think in bets — and care.")
+        XCTAssertEqual(MessageRow.withoutCitations("Not just technical: [Media: GoodFellas], [Trip: Hawaii]."), "Not just technical.")
+        XCTAssertEqual(MessageRow.withoutCitations("Your dad is ill [Personal: Dad], and you're busy."), "Your dad is ill, and you're busy.")
     }
 
     func testOnlyWorldQuestionsAreSearched() {

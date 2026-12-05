@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 
 public enum BrainSourceKind: String, Codable, CaseIterable, Hashable, Sendable {
     case meeting, library, article, movies, journal, project, trip
@@ -64,6 +65,7 @@ public struct SourceRegistry: BrainSourceRegistry, Sendable {
 
     public init(meetings: [Meeting] = [], projects: [Project] = [], includeCollections: Bool = true) {
         registered = Self.documents(meetings: meetings, projects: projects, includeCollections: includeCollections)
+            + InferoidExtensions.registeredDocumentFolders.flatMap { Self.documents(in: $0.url, label: $0.label) }
     }
 
     public func sources() -> [any BrainSource] { registered.map { $0 as any BrainSource } }
@@ -115,6 +117,66 @@ public struct SourceRegistry: BrainSourceRegistry, Sendable {
                                        includeInBrain: trip.includeInBrain)
         }
         return meetingDocs + collectionDocs + journalDocs + tripDocs + projects.flatMap { ProjectStore.documents(for: $0, includedOnly: false) }
+    }
+
+    /// Builds Brain sources from files in an app-registered folder. Extracted text is cached beside each source file
+    /// and invalidated when the source modification date changes.
+    public static func documents(in folder: URL, label: String) -> [BrainSourceDocument] {
+        let fm = FileManager.default
+        let allowed = Set(["pdf", "doc", "docx", "rtf", "txt", "md", "csv", "xls", "xlsx", "ppt", "pptx"])
+        let urls = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []
+        return urls.filter { allowed.contains($0.pathExtension.lowercased()) && !isExtractionCache($0) }.compactMap { url in
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+            let modified = values?.contentModificationDate ?? Date()
+            let date = ISO8601DateFormatter().string(from: modified)
+            let text = extractedText(for: url, modificationDate: modified)
+            return BrainSourceDocument(id: "folder:\(folder.path):\(url.lastPathComponent)", kind: .library,
+                                       title: url.lastPathComponent, date: date, chunks: Brain.chunks(text), includeInBrain: true)
+        }
+    }
+
+    private static let extractionCacheMarker = "# inferoid-extracted-text-modification-date:"
+
+    private static func isExtractionCache(_ url: URL) -> Bool {
+        guard url.pathExtension.lowercased() == "txt",
+              let firstLine = try? String(contentsOf: url, encoding: .utf8).split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first else {
+            return false
+        }
+        return firstLine.hasPrefix(extractionCacheMarker)
+    }
+
+    private static func extractedText(for url: URL, modificationDate: Date) -> String {
+        let cacheURL = url.appendingPathExtension("txt")
+        let key = modificationDate.timeIntervalSince1970
+        if let cached = try? String(contentsOf: cacheURL, encoding: .utf8),
+           let newline = cached.firstIndex(of: "\n"),
+           cached[..<newline].hasPrefix(extractionCacheMarker),
+           Double(String(cached[..<newline].dropFirst(extractionCacheMarker.count)).trimmingCharacters(in: .whitespaces)) == key {
+            return String(cached[cached.index(after: newline)...].drop(while: { $0 == "\n" }))
+        }
+
+        let text: String
+        switch url.pathExtension.lowercased() {
+        case "pdf":
+            text = PDFDocument(url: url)?.string ?? ""
+        case "docx":
+            let options: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: NSAttributedString.DocumentType.officeOpenXML]
+            text = (try? NSAttributedString(url: url, options: options, documentAttributes: nil).string) ?? ""
+        case "rtf":
+            let options: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: NSAttributedString.DocumentType.rtf]
+            text = (try? NSAttributedString(url: url, options: options, documentAttributes: nil).string) ?? ""
+        case "txt", "md", "csv":
+            text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        case "xlsx", "pptx":
+            let kind = url.pathExtension.lowercased() == "xlsx" ? "spreadsheet" : "presentation"
+            text = url.lastPathComponent + " (" + kind + ": text not extracted yet)"
+        default:
+            text = url.lastPathComponent
+        }
+
+        let cached = "\(extractionCacheMarker) \(key)\n\n\(text)"
+        try? cached.write(to: cacheURL, atomically: true, encoding: .utf8)
+        return text
     }
 
     public static func lookup(_ id: String, meetings: [Meeting], projects: [Project]) -> BrainSourceDocument? {
@@ -338,12 +400,20 @@ public enum Brain {
         SourceRegistry.documents(meetings: meetings, projects: projects)
     }
 
-    public static func context(for question: String, sourceHits: [SourceHit], sources: [any BrainSource], budget: Int = 12_000) -> String {
+    public static func context(for question: String, sourceHits: [SourceHit], sources: [any BrainSource], budget: Int = 12_000,
+                               wholeDocuments: Set<String> = []) -> String {
         let terms = terms(question)
         var out = ""
         for hit in sourceHits {
             guard let source = sources.first(where: { $0.sourceID == hit.sourceID }) else { continue }
             let heading = "### \(source.sourceKind.label): \(source.sourceTitle), \(source.sourceDate.prefix(10))\n"
+            if wholeDocuments.contains(source.sourceID) {
+                // "Tell me about the doc": keyword lines miss most of it (and "doc" matches "Docker"), so send the
+                // document itself, as much as fits.
+                let room = max(0, budget - out.count - heading.count)
+                out += heading + String(source.textChunks.joined(separator: "\n").prefix(room)) + "\n\n"
+                continue
+            }
             var block = heading
             for chunk in source.textChunks {
                 let lines = chunk.split(separator: "\n").filter { line in terms.contains { line.lowercased().contains($0) } }.prefix(12)

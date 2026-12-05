@@ -16,7 +16,7 @@ final class LlamaRuntimeTests: XCTestCase {
         XCTAssertTrue(c.isLlama)
         XCTAssertEqual(c.appModel, "llama:/tmp/base.gguf")
         XCTAssertEqual(NotesConfig.serverArguments(c), [
-            "-m", "/tmp/base.gguf", "--port", "8123", "-c", "32768", "-np", "1", "--cache-ram", "2048",
+            "-m", "/tmp/base.gguf", "--host", "127.0.0.1", "--port", "8123", "-c", "32768", "-np", "1", "--cache-ram", "2048",
             "--lora", "/tmp/brain.gguf", "--lora", "/tmp/notes.gguf", "--lora-init-without-apply",
         ])
     }

@@ -1,9 +1,10 @@
 {
-  "_comment": "What the apps' 'Update model' compares against. Mac: bump inkling-2-mini-g13 with PACK_REVISION in src/inferoid/brain.py. Windows: bump inkling-2-mini-gguf-q2kxl with MODEL_REVISION and the pinned sizes/checksums in apps/desktop/src-tauri/src/setup.rs, in the same release.",
+  "_comment": "What the apps' 'Update model' compares against. Mac: bump inkling-2-mini-g13 with PACK_REVISION in src/inferoid/brain.py and add the old revision to its replaces list (the app only offers updates from revisions listed there). Windows: bump inkling-2-mini-gguf-q2kxl with MODEL_REVISION and the pinned sizes/checksums in apps/desktop/src-tauri/src/setup.rs, in the same release.",
   "models": {
     "inkling-2-mini-g13": {
       "name": "Inkling 2 Mini",
-      "revision": "7a7c673e159f18a6313ab9099e15f85b8e607193"
+      "revision": "4eb6b2d5955ac598cd35c3a488f73ee0978e098d",
+      "replaces": ["7a7c673e159f18a6313ab9099e15f85b8e607193"]
     },
     "inkling-2-mini-gguf-q2kxl": {
       "name": "Inkling 2 Mini",

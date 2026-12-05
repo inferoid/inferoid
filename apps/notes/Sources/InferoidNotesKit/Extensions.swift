@@ -1,4 +1,19 @@
+import Foundation
 import SwiftUI
+
+public extension Notification.Name {
+    /// Post with the tab id as `object` to open an app-registered sidebar tab.
+    static let inferoidOpenTab = Notification.Name("inferoid.openTab")
+    static let inferoidOpenAssistant = Notification.Name("inferoid.openAssistant")
+    static let inferoidOpenMeeting = Notification.Name("inferoid.openMeeting")
+}
+
+/// The built-in destinations understood by `MainView`. Apps can set
+/// `InferoidExtensions.builtInSidebar` to limit the built-in rows they show.
+/// `nil` preserves the default Notes app sidebar.
+public enum BuiltInSidebarItem: String, CaseIterable, Hashable, Sendable {
+    case home, meetings, orbit, library, projects, journal, travels, routines, chats
+}
 
 /// Where an extension's sidebar row sits: with Home and Meetings at the top, or at the bottom (like an account row).
 public enum SidebarPlacement: Sendable {
@@ -12,13 +27,69 @@ public struct SidebarItem: Identifiable {
     public let systemImage: String
     public let view: AnyView
     public let placement: SidebarPlacement
+    public let badge: (@MainActor () -> Int?)?
 
-    public init(id: String, title: String, systemImage: String, view: AnyView, placement: SidebarPlacement = .top) {
+    public init(id: String, title: String, systemImage: String, view: AnyView, placement: SidebarPlacement = .top,
+                badge: (@MainActor () -> Int?)? = nil) {
         self.id = id
         self.title = title
         self.systemImage = systemImage
         self.view = view
         self.placement = placement
+        self.badge = badge
+    }
+}
+
+/// Generic host-provided setup item for Home.
+public struct HomeChecklistItem: Identifiable {
+    public let id: String
+    public let title: String
+    public let detail: String
+    public let done: @MainActor () -> Bool
+    public let buttonTitle: String?
+    public let action: (@MainActor () -> Void)?
+
+    public init(id: String, title: String, detail: String, done: @escaping @MainActor () -> Bool,
+                buttonTitle: String? = nil, action: (@MainActor () -> Void)? = nil) {
+        self.id = id; self.title = title; self.detail = detail; self.done = done
+        self.buttonTitle = buttonTitle; self.action = action
+    }
+}
+
+public struct BrainContactInfo: Codable, Hashable, Sendable, Identifiable {
+    public let id: Int64
+    public let name: String
+    public let email: String?
+    public let lastMet: String?
+    public let meetingCount: Int
+    public let notesSnippet: String
+}
+
+public struct RegisteredDocumentFolder: Sendable, Hashable {
+    public let url: URL
+    public let label: String
+
+    public init(url: URL, label: String) {
+        self.url = url
+        self.label = label
+    }
+}
+
+private final class DocumentFolderStore: @unchecked Sendable {
+    private var values: [RegisteredDocumentFolder] = []
+    private let lock = NSLock()
+
+    func snapshot() -> [RegisteredDocumentFolder] {
+        lock.lock()
+        defer { lock.unlock() }
+        return values
+    }
+
+    func register(_ folder: RegisteredDocumentFolder) {
+        lock.lock()
+        defer { lock.unlock() }
+        values.removeAll { $0.url.standardizedFileURL == folder.url.standardizedFileURL }
+        values.append(folder)
     }
 }
 
@@ -86,6 +157,15 @@ public struct SavedMeetingInfo: Sendable {
     }
 }
 
+public struct BriefingEvent: Sendable {
+    public let attendeeNames: [String]
+    public let attendeeEmails: [String]
+    public init(attendeeNames: [String], attendeeEmails: [String]) {
+        self.attendeeNames = attendeeNames
+        self.attendeeEmails = attendeeEmails
+    }
+}
+
 /// Something a person can do with a saved meeting, shown under "Send to" on the meeting. The handler's text is shown
 /// to the person when it finishes (for example "Sent to Notion").
 public struct MeetingAction: Identifiable {
@@ -93,13 +173,16 @@ public struct MeetingAction: Identifiable {
     public let title: String
     public let systemImage: String
     public let handler: @MainActor (SavedMeetingInfo) async throws -> String
+    public let isAvailable: (@MainActor (SavedMeetingInfo) -> Bool)?
 
     public init(id: String, title: String, systemImage: String,
-                handler: @escaping @MainActor (SavedMeetingInfo) async throws -> String) {
+                handler: @escaping @MainActor (SavedMeetingInfo) async throws -> String,
+                isAvailable: (@MainActor (SavedMeetingInfo) -> Bool)? = nil) {
         self.id = id
         self.title = title
         self.systemImage = systemImage
         self.handler = handler
+        self.isAvailable = isAvailable
     }
 }
 
@@ -110,9 +193,42 @@ public enum InferoidExtensions {
     private static var tools: [ChatTool] = []
     private static var actions: [MeetingAction] = []
     private static var savedHandlers: [@MainActor (SavedMeetingInfo) -> Void] = []
+    private static var briefingHandlers: [@MainActor (BriefingEvent) -> [String]] = []
+    private nonisolated static let documentFolderStore = DocumentFolderStore()
+
+    /// Replaces Home's "Inferoid" version card for an app with its own releases. When set, the kit does not check the
+    /// free app's GitHub releases (an app built on the kit must never install the free app over itself).
+    public static var appVersionCard: AnyView?
 
     /// When set, recording and chat don't start and show `message`; everything saved stays readable.
     public static var lock: KitLock?
+
+    /// The built-in sidebar rows to display. Leave `nil` for the complete default sidebar.
+    public static var builtInSidebar: Set<BuiltInSidebarItem>?
+
+    /// Folders whose readable documents should be included in Brain searches.
+    public nonisolated static var registeredDocumentFolders: [RegisteredDocumentFolder] { documentFolderStore.snapshot() }
+
+    public static func registerDocumentFolder(_ url: URL, label: String) {
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        documentFolderStore.register(RegisteredDocumentFolder(
+            url: url.standardizedFileURL,
+            label: cleanLabel.isEmpty ? url.lastPathComponent : cleanLabel
+        ))
+    }
+
+    /// Read-only contact projection for host apps such as Business.
+    public static func brainContacts(limit: Int = 200) -> [BrainContactInfo] {
+        guard let people = try? BrainStore().orbitPeople(limit: limit) else { return [] }
+        return people.compactMap { person in
+            let dossier = try? BrainStore().personDossier(person.entity.name)
+            let email = dossier?.aliases.first(where: { $0.aliasDisplay.contains("@") })?.aliasDisplay
+            let notes = dossier?.details.notes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return BrainContactInfo(id: person.entity.id, name: person.entity.name, email: email,
+                                    lastMet: person.lastMet, meetingCount: person.meetingCount,
+                                    notesSnippet: String(notes.prefix(240)))
+        }
+    }
 
     public static var meetingActions: [MeetingAction] { actions }
 
@@ -126,6 +242,14 @@ public enum InferoidExtensions {
         savedHandlers.append(handler)
     }
 
+    public static func addBriefingLines(_ handler: @escaping @MainActor (BriefingEvent) -> [String]) {
+        briefingHandlers.append(handler)
+    }
+
+    public static func extraBriefingLines(for event: BriefingEvent) -> [String] {
+        briefingHandlers.flatMap { $0(event) }
+    }
+
     static func meetingSaved(folder: URL) {
         guard let info = SavedMeetingInfo(folder: folder) else { return }
         for handler in savedHandlers { handler(info) }
@@ -133,6 +257,11 @@ public enum InferoidExtensions {
 
     /// Shown at the top of Home when set (for example: plan, setup checklist).
     public static var homeStatus: AnyView?
+    /// If supplied, replaces the kit's default personal-app checklist on Home.
+    public static var homeChecklistItems: [HomeChecklistItem]?
+    /// Set once at launch, before any chat; read from background work too.
+    nonisolated(unsafe) public static var assistantOpening: String?
+    nonisolated(unsafe) public static var assistantCapabilities: String?
 
     public static var sidebarItems: [SidebarItem] { items }
     public static var topItems: [SidebarItem] { items.filter { $0.placement == .top } }

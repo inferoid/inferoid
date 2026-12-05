@@ -16,6 +16,10 @@ public final class Recorder: ObservableObject {
     @Published var notes: Notes?
     @Published var notesInfo = ""
     @Published private(set) var attendeeNames: [String] = []
+    /// Transcript label for the other side: the one guest's name, or "Them".
+    @Published private(set) var otherLabel = "Them"
+    /// The notes as the user edited them after the meeting (Markdown); nil until they edit.
+    @Published var editedNotes: String?
     private var attendeeEmails: [String] = []
     @Published var elapsed: TimeInterval = 0
     @Published var levelMe: Float = 0
@@ -68,6 +72,13 @@ public final class Recorder: ObservableObject {
     private var deviceWatcher: AudioDeviceWatcher?
     private var wakeObserver: NSObjectProtocol?
     private var ticks = 0
+    // Transcript timing: the call side's real sample rate (when it differs from what the tap reports), gap padding
+    // and a per-meeting report saved in meta.json so timing problems can be diagnosed from a saved meeting.
+    private var themRateOverride: Double?
+    private var rateFixes = 0
+    private var lastDriftPad: [RecordingJournal.Channel: Date] = [:]
+    private var paddedSeconds: [RecordingJournal.Channel: Double] = [:]
+    private var audioReport: [String: Any]?
     /// Meetings that were interrupted (crash, force quit, power loss) and can be recovered from their audio.
     @Published var pendingRecoveries: [RecordingJournal.Pending] = []
 
@@ -116,7 +127,7 @@ public final class Recorder: ObservableObject {
         error = nil
         await prepare()
         guard await transcriber.isReady else { return }
-        lines = []; notes = nil; notesInfo = ""; savedFolder = nil; feedbackFor = nil; elapsed = 0
+        lines = []; notes = nil; editedNotes = nil; notesInfo = ""; savedFolder = nil; feedbackFor = nil; elapsed = 0
         started = Date()
         privateModeAtStart = PrivateMode.isEnabled
         let calendarContext = await MeetingCalendar.currentContext(at: started)
@@ -125,7 +136,9 @@ public final class Recorder: ObservableObject {
 
         let me = Segmenter { [weak self] samples, start, end in self?.utterance("Me", samples, start, end) }
         let otherSpeaker = calendarContext.otherParticipant ?? "Them"
-        let them = Segmenter { [weak self] samples, start, end in self?.utterance(otherSpeaker, samples, start, end) }
+        otherLabel = otherSpeaker
+        // The label is looked up when each line is transcribed, so renaming people mid-call applies from then on.
+        let them = Segmenter { [weak self] samples, start, end in self?.utterance("Them", samples, start, end) }
         segMe = me; segThem = them
 
         let journal = try? RecordingJournal(manifest: .init(started: started, template: template.rawValue, model: model,
@@ -134,6 +147,7 @@ public final class Recorder: ObservableObject {
         let statsMe = ChannelStats(), statsThem = ChannelStats()
         self.statsMe = statsMe; self.statsThem = statsThem
         lastRestart = [:]; restartsInARow = [:]; healthMessage = nil
+        themRateOverride = nil; rateFixes = 0; lastDriftPad = [:]; paddedSeconds = [:]; audioReport = nil
         let pushMe: ([Float]) -> Void = { [meQueue] samples in
             meQueue.async { statsMe.record(samples); journal?.append(samples, to: .me); me.push(samples) }
         }
@@ -144,9 +158,16 @@ public final class Recorder: ObservableObject {
 
         var problems: [String] = []
         if await AVCaptureDevice.requestAccess(for: .audio) {
+            // Another app may have moved the Mac's input since the mic was picked (screen-mirroring tools do this):
+            // put the picked one back so the call app hears it too.
+            if let uid = Prefs.shared.micDeviceUID, let device = AudioInputDevice.find(uid: uid),
+               AudioInputDevice.systemDefault()?.uid != uid {
+                device.makeSystemDefault()
+            }
             let capture = MicCapture()
             do {
-                try capture.start(pushMe, voiceProcessingEnabled: Prefs.shared.voiceProcessingEnabled)
+                try capture.start(pushMe, voiceProcessingEnabled: Prefs.shared.voiceProcessingEnabled,
+                                  deviceUID: Prefs.shared.micDeviceUID)
                 mic = capture
                 if capture.voiceProcessing { fallBackIfSilent(capture, pushMe) }
             } catch { problems.append("Microphone: \(error.localizedDescription)") }
@@ -172,7 +193,7 @@ public final class Recorder: ObservableObject {
             Task { @MainActor in
                 let r = Recorder.shared
                 if change == .input { r.restart(.me, reason: "switched to another microphone") }
-                else { r.restart(.them, reason: "switched to another speaker or headset") }
+                else { r.themRateOverride = nil; r.restart(.them, reason: "switched to another speaker or headset") }
             }
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
@@ -211,11 +232,40 @@ public final class Recorder: ObservableObject {
                 restart(.me, reason: "stopped sending audio")
             } else if s.total > RecordingJournal.rate * 3, now.timeIntervalSince(s.lastSound) > 5,
                       (restartsInARow[.me] ?? 0) < 3 {
-                restart(.me, reason: "gave only silence")
+                if let silent = currentMic(), silent.isVirtual, let builtIn = AudioInputDevice.builtIn() {
+                    // A virtual device (screen mirroring, webcam app) took over the input: move to the real mic.
+                    switchMicrophone(to: builtIn.uid)
+                    let note = "\(silent.name) gave no sound; switched to \(builtIn.name)."
+                    error = note; healthMessage = note
+                } else {
+                    restart(.me, reason: "gave only silence")
+                }
             }
         }
         if system != nil, now.timeIntervalSince(statsThem.snapshot.lastCallback) > 3 {
             restart(.them, reason: "stopped sending audio")
+        }
+        // Call audio arriving at a different rate than it is labelled (a headset switching to call mode): reopen it
+        // at the measured rate. Otherwise the call side's clock runs slow and its voice reaches the speech model sped up.
+        if let s = system, rateFixes < 3, let measured = s.measuredRate(),
+           SystemAudioCapture.rateMismatch(measured: measured, labelled: s.inputRate) {
+            themRateOverride = SystemAudioCapture.nearestStandardRate(measured)
+            rateFixes += 1
+            lastRestart[.them] = nil   // a wrong rate is fixed now, even right after another restart
+            restart(.them, reason: "sent audio at \(Int(measured)) Hz, not \(Int(s.inputRate)) Hz")
+        }
+        // Any channel more than 2 s behind the clock (short stalls the restart check doesn't catch): fill with silence
+        // so both sides stay in step in the transcript.
+        for channel in [RecordingJournal.Channel.me, .them] {
+            let live = channel == .me ? mic != nil : system != nil
+            guard live, let push = channel == .me ? pushMe : pushThem else { continue }
+            if let last = lastRestart[channel], now.timeIntervalSince(last) < 3 { continue }
+            if let last = lastDriftPad[channel], now.timeIntervalSince(last) < 3 { continue }
+            let stats = channel == .me ? statsMe : statsThem
+            if ChannelStats.lagSeconds(stats.snapshot, now: now) > 2 {
+                paddedSeconds[channel, default: 0] += padGap(stats, push)
+                lastDriftPad[channel] = now
+            }
         }
         // Healthy again for 30 s: forget earlier restarts and clear the notice.
         for channel in [RecordingJournal.Channel.me, .them] {
@@ -239,18 +289,19 @@ public final class Recorder: ObservableObject {
         let label = channel == .me ? "Microphone" : "Call audio"
         let stats = channel == .me ? statsMe : statsThem
         guard let push = channel == .me ? pushMe : pushThem else { return }
-        padGap(stats, push)
+        paddedSeconds[channel, default: 0] += padGap(stats, push)
         do {
             switch channel {
             case .me:
                 mic?.stop()
                 let fresh = MicCapture()
-                try fresh.start(push, voiceProcessingEnabled: false)   // a restart means trouble: keep it simple
+                try fresh.start(push, voiceProcessingEnabled: false,   // a restart means trouble: keep it simple
+                                deviceUID: Prefs.shared.micDeviceUID)
                 mic = fresh
             case .them:
                 system?.stop()
                 let fresh = SystemAudioCapture()
-                try fresh.start(push)
+                try fresh.start(push, rateOverride: themRateOverride)
                 system = fresh
             }
             stats.restarted()
@@ -265,17 +316,66 @@ public final class Recorder: ObservableObject {
         }
     }
 
-    private func padGap(_ stats: ChannelStats, _ push: ([Float]) -> Void) {
+    /// Switches the microphone (nil = the Mac's default input). Saved for later meetings; during a meeting the mic
+    /// side reopens on the new device right away and the gap is filled with silence.
+    func switchMicrophone(to uid: String?) {
+        Prefs.shared.micDeviceUID = uid
+        // Switch it for the whole Mac too, so Zoom/Meet (set to "Same as System") use the same microphone.
+        if let uid, let device = AudioInputDevice.find(uid: uid) { device.makeSystemDefault() }
+        guard isRecording, let push = pushMe else { return }
+        paddedSeconds[.me, default: 0] += padGap(statsMe, push)
+        mic?.stop()
+        let fresh = MicCapture()
+        do {
+            try fresh.start(push, voiceProcessingEnabled: false, deviceUID: uid)
+            mic = fresh
+            statsMe.restarted()
+            restartsInARow[.me] = 0; lastRestart[.me] = Date()
+            if error == healthMessage { error = nil }
+            healthMessage = nil
+        } catch {
+            mic = nil
+            self.error = "Could not switch the microphone: \(error.localizedDescription)"
+        }
+    }
+
+    /// The microphone in use: the one picked in the app if connected, otherwise the Mac's input.
+    private func currentMic() -> AudioInputDevice? {
+        Prefs.shared.micDeviceUID.flatMap(AudioInputDevice.find(uid:)) ?? AudioInputDevice.systemDefault()
+    }
+
+    /// Pushes silence for the time a channel is behind the clock. Returns the seconds padded.
+    @discardableResult
+    private func padGap(_ stats: ChannelStats, _ push: ([Float]) -> Void) -> Double {
         let s = stats.snapshot
-        guard let first = s.firstSample else { return }
+        guard let first = s.firstSample else { return 0 }
         var missing = Int(Date().timeIntervalSince(first) * Double(RecordingJournal.rate)) - s.total
-        guard missing > RecordingJournal.rate / 2 else { return }
+        guard missing > RecordingJournal.rate / 2 else { return 0 }
         missing = min(missing, RecordingJournal.rate * 3600)
+        let seconds = Double(missing) / Double(RecordingJournal.rate)
         while missing > 0 {
             let n = min(missing, RecordingJournal.rate)
             push([Float](repeating: 0, count: n))
             missing -= n
         }
+        return seconds
+    }
+
+    /// Timing health of the meeting just recorded, saved in meta.json: audio seconds per clock second for each side
+    /// (1.0 = in step), silence padded, and the call side's tap / labelled / measured sample rates.
+    private func makeAudioReport() -> [String: Any] {
+        var r: [String: Any] = ["rate_fixes": rateFixes]
+        for (channel, stats) in [(RecordingJournal.Channel.me, statsMe), (.them, statsThem)] {
+            let key = channel == .me ? "me" : "them"
+            if let ratio = ChannelStats.clockRatio(stats.snapshot) { r["\(key)_clock_ratio"] = (ratio * 1000).rounded() / 1000 }
+            r["\(key)_padded_s"] = ((paddedSeconds[channel] ?? 0) * 10).rounded() / 10
+        }
+        if let s = system {
+            r["them_tap_rate"] = s.tapRate
+            r["them_input_rate"] = s.inputRate
+            if let m = s.measuredRate(window: 1) { r["them_measured_rate"] = m.rounded() }
+        }
+        return r
     }
 
     /// Voice processing can deliver pure silence (for example while another app also uses it on the same mic).
@@ -287,7 +387,7 @@ public final class Recorder: ObservableObject {
             capture.stop()
             let plain = MicCapture()
             do {
-                try plain.start(pushMe, voiceProcessingEnabled: false)
+                try plain.start(pushMe, voiceProcessingEnabled: false, deviceUID: Prefs.shared.micDeviceUID)
                 mic = plain
                 error = "The echo filter gave silence on this microphone, so Inferoid turned it off for this meeting."
             } catch {
@@ -301,7 +401,7 @@ public final class Recorder: ObservableObject {
         Task { @MainActor in
             let task = Task {
                 guard let text = try? await self.transcriber.transcribe(samples), !text.isEmpty else { return }
-                let line = Line(speaker: speaker, start: start, end: end, text: text)
+                let line = Line(speaker: speaker == "Me" ? "Me" : self.otherLabel, start: start, end: end, text: text)
                 let index = self.lines.firstIndex { $0.start > start } ?? self.lines.endIndex
                 self.lines.insert(line, at: index)
                 self.lines = TranscriptDeduper.deduplicated(self.lines)
@@ -316,7 +416,8 @@ public final class Recorder: ObservableObject {
         let count = lines.count
         do { try await ModelManager.shared.ensure(model) } catch { prefillBusy = false; return }
         await Summarizer.prefill(transcript: transcriptText(lines), template: template, model: model,
-                                 attendeeNames: attendeeNames, instructions: Prefs.instructionsNow)
+                                 attendeeNames: attendeeNames, instructions: Prefs.instructionsNow,
+                                 meName: ChatStore.shared.userDisplayName, glossary: Prefs.glossaryNow)
         prefilledLines = count
         prefillBusy = false
     }
@@ -325,6 +426,7 @@ public final class Recorder: ObservableObject {
         guard isRecording else { return }
         timer?.invalidate(); timer = nil
         prefillTimer?.invalidate(); prefillTimer = nil
+        audioReport = makeAudioReport()
         mic?.stop(); system?.stop(); mic = nil; system = nil
         deviceWatcher = nil
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
@@ -362,6 +464,7 @@ public final class Recorder: ObservableObject {
         await prepare()
         guard await transcriber.isReady else { return }
         error = nil; notes = nil; notesInfo = ""; savedFolder = nil; feedbackFor = nil
+        audioReport = nil   // the report belongs to a live recording, not to audio recovered later
         isWriting = true
         var recovered: [Line] = []
         let total = max(1, p.seconds)
@@ -395,6 +498,7 @@ public final class Recorder: ObservableObject {
         lines = TranscriptDeduper.deduplicated(recovered.sorted { $0.start < $1.start })
         started = p.manifest.started
         attendeeNames = p.manifest.attendees
+        otherLabel = p.manifest.otherSpeaker
         elapsed = total
         if lines.isEmpty {
             status = "Nothing was said in the interrupted meeting"
@@ -405,15 +509,37 @@ public final class Recorder: ObservableObject {
         if savedFolder != nil { discardRecovery(p) }
     }
 
+    /// The user edited who is in the meeting. Relabels the other side's lines already transcribed, and,
+    /// once the meeting is saved, the saved files too.
+    func setAttendees(_ names: [String]) {
+        let names = Store.cleanNames(names)
+        attendeeNames = names
+        let label = Store.otherLabel(for: names)
+        if label != otherLabel {
+            let old = otherLabel
+            lines = lines.map { var l = $0; if l.speaker == old { l.speaker = label }; return l }
+            otherLabel = label
+        }
+        if !isRecording, !isWriting, let folder = savedFolder {
+            do {
+                try Store.setAttendees(names, in: folder, meName: ChatStore.shared.userDisplayName)
+                if editedNotes != nil { editedNotes = try? String(contentsOf: folder.appendingPathComponent("notes.md"), encoding: .utf8) }
+                reloadMeetings()
+            }
+            catch { self.error = "Names: \(error.localizedDescription)" }
+        }
+    }
+
     func writeNotes() async {
         guard !lines.isEmpty else { status = "Nothing was said"; return }
         if Grounding.wordCount(lines) < Grounding.minWords {
             notes = Grounding.shortNotes(lines)
             notesInfo = "Not enough was said for notes; the transcript is saved."
             status = "Notes ready"
-            savedFolder = try? Store.save(started: started, lines: lines, notes: notes,
-                                          meta: ["template": template.rawValue, "duration_s": Int(elapsed), "short": true,
-                                                 "privateMode": privateModeAtStart],
+            var shortMeta: [String: Any] = ["template": template.rawValue, "duration_s": Int(elapsed), "short": true,
+                                            "privateMode": privateModeAtStart]
+            if let audioReport { shortMeta["audio_clock"] = audioReport }
+            savedFolder = try? Store.save(started: started, lines: lines, notes: notes, meta: shortMeta,
                                           attendeeNames: attendeeNames)
             if let folder = savedFolder, let brain = try? BrainStore() {
                 let startedText = ISO8601DateFormatter().string(from: started)
@@ -428,18 +554,24 @@ public final class Recorder: ObservableObject {
         let writeStarted = Date()
         var meta: [String: Any] = ["model": model, "template": template.rawValue,
                                    "duration_s": Int(elapsed), "speech_model": "parakeet-tdt-0.6b-v2",
+                                   "notes_prompt": NotesPrompt.for(model: model).version,
                                    "privateMode": privateModeAtStart]
         if !attendeeNames.isEmpty { meta["attendees"] = attendeeNames }
         if !attendeeEmails.isEmpty { meta["attendee_emails"] = attendeeEmails }
+        if let audioReport { meta["audio_clock"] = audioReport }
         do {
             if ModelManager.shared.manages(model) { status = "Loading the notes model…" }
             try await ModelManager.shared.ensure(model)
             status = "Writing notes on this Mac…"
             let lastShown = Stamp()
             let instructions = Prefs.instructionsNow
+            let glossary = Prefs.glossaryNow
+            if !glossary.isEmpty { meta["glossary_terms"] = glossary.count }
             if !instructions.isEmpty { meta["instructions"] = instructions }
             let result = try await Summarizer.run(transcript: transcriptText(lines), template: template, model: model,
-                                                  attendeeNames: attendeeNames, instructions: instructions) { text in
+                                                  attendeeNames: attendeeNames, instructions: instructions,
+                                                  meName: ChatStore.shared.userDisplayName,
+                                                  glossary: glossary) { text in
                 Task { @MainActor in
                     let r = Recorder.shared
                     guard r.isWriting, Date().timeIntervalSince(lastShown.date) > 0.15, let partial = partialNotes(text) else { return }
@@ -447,7 +579,8 @@ public final class Recorder: ObservableObject {
                     r.notes = partial
                 }
             }
-            let (checked, dropped) = Grounding.check(result.notes, transcript: transcriptText(lines), attendees: attendeeNames)
+            let (checked, dropped) = Grounding.check(result.notes, transcript: transcriptText(lines),
+                                                     attendees: attendeeNames + glossary)
             notes = checked
             notesInfo = String(format: "Written by %@ on this Mac in %.0f s", Summarizer.displayName(model), result.seconds)
             if dropped > 0 {
@@ -464,6 +597,10 @@ public final class Recorder: ObservableObject {
             status = "Transcript saved; notes failed"
         }
         savedFolder = try? Store.save(started: started, lines: lines, notes: notes, meta: meta, attendeeNames: attendeeNames)
+        // The model writes "Me" and "Them" as the transcript labels them: put the names in.
+        if let folder = savedFolder, notes != nil, !attendeeNames.isEmpty || !ChatStore.shared.userDisplayName.isEmpty {
+            _ = try? Store.setAttendees(attendeeNames, in: folder, meName: ChatStore.shared.userDisplayName)
+        }
         if notes != nil, Prefs.shared.askFeedback { feedbackFor = savedFolder }
         reloadMeetings()
         isWriting = false
@@ -486,11 +623,11 @@ public final class Recorder: ObservableObject {
     @Published var askAnswer = ""
     @Published var askSources: [SourceHit] = []
     @Published var askBusy = false
-    @Published var meetings: [Meeting] = []
+    @Published public internal(set) var meetings: [Meeting] = []
     @Published var brainBackfillProgress: Double?
     @Published var brainBackfillStatus = ""
 
-    func reloadMeetings() { meetings = Brain.load() }
+    public func reloadMeetings() { meetings = Brain.load() }
 
     func canDeleteMeeting(_ meeting: Meeting) -> Bool {
         guard !isRecording else { return false }

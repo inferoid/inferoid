@@ -161,7 +161,8 @@ final class BrainModelTests: XCTestCase {
     func testChatNeedsRecordsRejectsSmallTalkAndAssistantQuestions() {
         let smallTalk = [
             "Hi", "Hello there", "Hey, how are you?", "How are you doing?", "How are you today?",
-            "Who are you?", "Tell me about yourself", "What can you do?", "Thanks!", "Thank you, that's helpful."
+            "Who are you?", "Tell me about yourself", "What can you do?", "Thanks!", "Thank you, that's helpful.",
+            "How are things going with you?", "How have you been?", "How's life?"
         ]
         XCTAssertTrue(smallTalk.allSatisfy { !ChatStore.needsRecords($0) })
     }

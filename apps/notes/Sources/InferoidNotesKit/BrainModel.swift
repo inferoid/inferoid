@@ -24,7 +24,7 @@ struct BrainModelConfig: Decodable, Equatable {
     /// chunks keep an 8.5K-token Brain prompt inside a 24 GB Mac's GPU memory: with g13's defaults 8 of 12 such prompts
     /// failed with Metal "Insufficient Memory" on a 24 GB M4 (11-23), with these settings none did.
     static func serverArguments(_ c: BrainModelConfig) -> [String] {
-        ["serve", "--model", c.model_dir, "--port", String(c.port ?? 8095), "--ctx", "24576", "--kv", "q8",
+        ["serve", "--model", c.model_dir, "--host", "127.0.0.1", "--port", String(c.port ?? 8095), "--ctx", "24576", "--kv", "q8",
          "--no-vision", "--mtp", "auto", "--parallel", "1", "--disk-cache", "0", "--ram-cache", "1", "--prefill-step", "512"]
     }
 }

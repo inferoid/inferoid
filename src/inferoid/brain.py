@@ -19,18 +19,20 @@ from pathlib import Path
 from . import notes
 
 MIN_RAM_GB = 24
-PORT = 8095
+PORT = 18095  # not 8095: Cursor (and other dev tools) listen there, and g13 then fails to bind
 # g13 v0.3.1 (MIT), pinned to its commit.
 G13_SOURCE = "git+https://gitlab.com/karulab/g13-engine.git@c91c0180f9ec099f67e09ff5a4645efbdcee53b5"
 # Inkling 2 Mini, g13 3-bit BF16 pack (Apache-2.0 weights + Thinking Machines' acceptable-use policy), pinned revision.
-PACK_REPO = "yonlyyone/Inkling-2-Mini-g13-q3-bf16"
-PACK_REVISION = "7a7c673e159f18a6313ab9099e15f85b8e607193"
+# Inferoid's mirror of yonlyyone/Inkling-2-Mini-g13-q3-bf16 @7a7c673 (same weights) plus the notes prompt tuned for it.
+PACK_REPO = "Inferoid/Inkling-2-Mini-g13-q3-bf16"
+PACK_REVISION = "4eb6b2d5955ac598cd35c3a488f73ee0978e098d"
 PACK_URL = f"https://huggingface.co/{PACK_REPO}/resolve/{PACK_REVISION}"
 PACK_FILES = {  # file -> sha256
-    "README.md": "1d667d2f11aa8a0db3b9201d0b3692d824e191f8756dec5765bb87f565326144",
+    "README.md": "63aad1f49246d5945015bbab26de7cbf46c53f6245317b6465c4ac61a204d08f",
     "chat_template.jinja": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
     "config.json": "e2bc953bb88cd286fbe41b7ac9bf9001e6bd494b67fd374e4674bc428f37de30",
     "generation_config.json": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+    "inferoid_notes.json": "5d5482b5fdb2a189504ca05f6842f73a2516403f91979645172a8763533f6d3e",  # notes prompt v8
     "model.safetensors.index.json": "5e741fa694a414f74cdca0c6bc0f7d64bcbca145cfa57632bed1ea0588144a33",
     "model-00001-of-00003.safetensors": "efe05e885d424213c22a26465f77f6a9f449206c11cf7612b591620158f235a7",
     "model-00002-of-00003.safetensors": "3cdebdb22609b4de2aa630f6bb9b1905098db2d80eeec6a1195c8de80dcfc76c",

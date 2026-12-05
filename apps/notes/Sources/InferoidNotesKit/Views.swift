@@ -42,12 +42,12 @@ public struct MainView: View {
 
     private var brainSection: some View {
         Section("Brain") {
-            Label("Orbit", systemImage: "circle.hexagongrid").tag(Pane.brainOrbit)
-            Label("Library", systemImage: "books.vertical").tag(Pane.library)
-            Label("Travels", systemImage: "airplane").tag(Pane.travels)
-            Label("Journal", systemImage: "book.pages").tag(Pane.journal)
-            Label("Projects", systemImage: "folder").tag(Pane.projects)
-            Label("Routines", systemImage: "repeat").tag(Pane.routines)
+            if InferoidExtensions.builtInSidebar?.contains(.orbit) != false { Label("Orbit", systemImage: "circle.hexagongrid").tag(Pane.brainOrbit) }
+            if InferoidExtensions.builtInSidebar?.contains(.library) != false { Label("Library", systemImage: "books.vertical").tag(Pane.library) }
+            if InferoidExtensions.builtInSidebar?.contains(.travels) != false { Label("Travels", systemImage: "airplane").tag(Pane.travels) }
+            if InferoidExtensions.builtInSidebar?.contains(.journal) != false { Label("Journal", systemImage: "book.pages").tag(Pane.journal) }
+            if InferoidExtensions.builtInSidebar?.contains(.projects) != false { Label("Projects", systemImage: "folder").tag(Pane.projects) }
+            if InferoidExtensions.builtInSidebar?.contains(.routines) != false { Label("Routines", systemImage: "repeat").tag(Pane.routines) }
         }
     }
 
@@ -97,11 +97,12 @@ public struct MainView: View {
     public var body: some View {
         NavigationSplitView {
             List(selection: $pane) {
-                Label("Home", systemImage: "house").tag(Pane.home)
-                Label("Meetings", systemImage: "person.2.wave.2").tag(Pane.meetings)
+                if InferoidExtensions.builtInSidebar?.contains(.home) != false { Label("Home", systemImage: "house").tag(Pane.home) }
+                if InferoidExtensions.builtInSidebar?.contains(.meetings) != false { Label("Meetings", systemImage: "person.2.wave.2").tag(Pane.meetings) }
                 brainSection
                 ForEach(InferoidExtensions.topItems) { item in
-                    Label(item.title, systemImage: item.systemImage).tag(Pane.extensionTab(item.id))
+                    HStack { Label(item.title, systemImage: item.systemImage); Spacer(); if let n = item.badge?(), n > 0 { Text("\(n)").font(.caption2).padding(.horizontal, 5).padding(.vertical, 2).background(Capsule().fill(Color.accentColor.opacity(0.18))) } }
+                        .tag(Pane.extensionTab(item.id))
                 }
                 if rec.isRecording || rec.isWriting || !rec.lines.isEmpty {
                     Section("Now") {
@@ -112,7 +113,7 @@ public struct MainView: View {
                 }
                 let projectChatIDs = Set(ProjectStore.shared.projects.flatMap(\.chatIDs)).union(PersonChats.allIDs)
                 let saved = chats.threads.filter { !$0.messages.isEmpty && !projectChatIDs.contains($0.id) && $0.id != AssistantIntro.threadID }
-                Section("Chats") {
+                if InferoidExtensions.builtInSidebar?.contains(.chats) != false { Section("Chats") {
                     Label("New chat", systemImage: "square.and.pencil").tag(Pane.newChat)
                     if chats.assistantThread != nil {
                         AssistantSidebarRow(unread: pane == .chat(AssistantIntro.threadID) ? 0 : chats.unreadCount(AssistantIntro.threadID))
@@ -133,16 +134,19 @@ public struct MainView: View {
                                     }
                                 }
                         }
-                }
+                } }
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
+            .onReceive(NotificationCenter.default.publisher(for: .inferoidOpenMeeting)) { note in
+                if let id = note.object as? String { pane = .meeting(id) }
+            }
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 2) {
                     Divider().padding(.bottom, 6)
                     ForEach(InferoidExtensions.bottomItems) { item in
                         Button { pane = .extensionTab(item.id) } label: {
-                            Label(item.title, systemImage: item.systemImage)
+                            HStack { Label(item.title, systemImage: item.systemImage); Spacer(); if let n = item.badge?(), n > 0 { Text("\(n)").font(.caption2).padding(.horizontal, 5).padding(.vertical, 2).background(Capsule().fill(Color.accentColor.opacity(0.18))) } }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 10).padding(.vertical, 7)
                                 .background(RoundedRectangle(cornerRadius: 6)
@@ -178,6 +182,8 @@ public struct MainView: View {
             }
         }
         .frame(minWidth: 820, minHeight: 560)
+        .onReceive(NotificationCenter.default.publisher(for: .inferoidOpenTab)) { note in if let id = note.object as? String { pane = .extensionTab(id) } }
+        .onReceive(NotificationCenter.default.publisher(for: .inferoidOpenAssistant)) { _ in pane = .chat(AssistantIntro.threadID) }
         .onAppear { rec.reloadMeetings(); RoutineStore.shared.start() }
         .onChange(of: rec.isRecording) { _, on in if on { pane = .live } }
         .onChange(of: pane) { _, new in
@@ -228,7 +234,6 @@ public struct MainView: View {
 
 struct HomeStatusView: View {
     @EnvironmentObject var rec: Recorder
-    @ObservedObject private var chats = ChatStore.shared
     @Binding var pane: Pane?
     @State private var testing = false
     @State private var testResult: String?
@@ -244,13 +249,15 @@ struct HomeStatusView: View {
                     Spacer()
                     ModelStatusPill()
                 }
-                GetStartedCard(pane: $pane)
                 if let status = InferoidExtensions.homeStatus { status }
+                GetStartedCard(pane: $pane)
                 card {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("AI model").font(.headline)
                             Text(Summarizer.displayName(rec.model)).foregroundStyle(.secondary)
+                            Text(modelBuild).font(.caption).foregroundStyle(.tertiary).textSelection(.enabled)
+                                .help("The exact model build and notes prompt on this Mac")
                             if let testResult {
                                 Label(testResult, systemImage: testOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                     .foregroundStyle(testOK ? Color.green : Color.orange)
@@ -266,32 +273,19 @@ struct HomeStatusView: View {
                         }
                     }
                 }
-                card {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Inferoid").font(.headline)
-                            Text("Version \(appUpdater.currentVersion)").foregroundStyle(.secondary)
-                            appUpdateLine
+                if let custom = InferoidExtensions.appVersionCard {
+                    card { custom }
+                } else {
+                    card {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Inferoid").font(.headline)
+                                Text("Version \(appUpdater.currentVersion)").foregroundStyle(.secondary)
+                                appUpdateLine
+                            }
+                            Spacer()
+                            appUpdateButton
                         }
-                        Spacer()
-                        appUpdateButton
-                    }
-                }
-                card {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Start").font(.headline)
-                        HStack(spacing: 10) {
-                            Button { pane = .newChat } label: { Label("New chat", systemImage: "square.and.pencil") }
-                                .buttonStyle(.borderedProminent)
-                            Button {
-                                if !rec.isRecording { rec.toggle() }
-                                pane = .live
-                            } label: { Label(rec.isRecording ? "Open the meeting" : "Start meeting", systemImage: "mic.fill") }
-                                .disabled(rec.isWriting)
-                            MeetingSettings()
-                        }
-                        Text("\(rec.meetings.count) meetings and \(savedChats) chats on this Mac. Nothing is sent to a cloud AI.")
-                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -301,14 +295,25 @@ struct HomeStatusView: View {
         }
         .navigationTitle("Home")
         .task {
-            if appUpdater.state == .idle { await appUpdater.check() }
+            if InferoidExtensions.appVersionCard == nil, appUpdater.state == .idle { await appUpdater.check() }
             if modelUpdater.state == .idle { await modelUpdater.check() }
         }
     }
 
-    private var savedChats: Int { chats.threads.filter { !$0.messages.isEmpty }.count }
 
     /// Model update: shown under Test model. A new or fine-tuned pack in models.json shows "Update model".
+    /// Which exact build runs: "Build 4eb6b2d · notes prompt v8". Models change (Inkling today, others later), so the
+    /// pack revision and the prompt version tell users and support which one wrote a given set of notes.
+    private var modelBuild: String {
+        var parts: [String] = []
+        if let brain = BrainModelConfig.load(), rec.model == brain.appModel, let rev = ModelUpdater.shared.installedRevision {
+            parts.append("Build \(rev.prefix(7))")
+        }
+        let prompt = NotesPrompt.for(model: rec.model)
+        parts.append(prompt.version == "built-in" ? "built-in notes prompt" : "notes prompt \(prompt.version)")
+        return parts.joined(separator: " · ")
+    }
+
     @ViewBuilder private var modelUpdateControl: some View {
         switch modelUpdater.state {
         case .available(let name):
@@ -450,7 +455,7 @@ struct MeetingsView: View {
                             .font(.callout.weight(.medium))
                     } else {
                         Label("Start during a calendar event and Inferoid uses the guests' names. "
-                              + "With one guest, the transcript shows their name instead of \"Them\".", systemImage: "calendar")
+                              + "You can add or change names at the top of the meeting.", systemImage: "calendar")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     HStack(spacing: 10) {
@@ -566,6 +571,7 @@ struct MeetingSettings: View {
             .labelsHidden().fixedSize()
             .help("What kind of meeting: changes what the notes focus on")
             ModelMenu()
+            MicMenu()
         }
     }
 }
@@ -593,10 +599,37 @@ struct ModelMenu: View {
     }
 }
 
+/// The microphone for your side of the call. Picking one switches it for the whole Mac (System Settings > Sound >
+/// Input), and right away during a meeting.
+struct MicMenu: View {
+    @EnvironmentObject var rec: Recorder
+    @ObservedObject private var prefs = Prefs.shared
+
+    var body: some View {
+        // Listed fresh on every redraw, so a headset plugged in mid-meeting shows up.
+        let devices = AudioInputDevice.all()
+        let system = AudioInputDevice.systemDefault()
+        let picked = prefs.micDeviceUID.flatMap { uid in devices.first { $0.uid == uid } } ?? system
+        return Menu {
+            ForEach(devices) { d in
+                let name = d.isVirtual ? "\(d.name) (virtual)" : d.name
+                Button { rec.switchMicrophone(to: d.uid) } label: {
+                    if d.uid == picked?.uid { Label(name, systemImage: "checkmark") } else { Text(name) }
+                }
+            }
+        } label: {
+            Label(picked?.name ?? "No microphone", systemImage: "mic")
+        }
+        .fixedSize()
+        .help("Your microphone, for Inferoid and the rest of the Mac. Picking one during a meeting switches right away.")
+    }
+}
+
 // MARK: - Meeting in progress
 
 struct LiveMeetingView: View {
     @EnvironmentObject var rec: Recorder
+    @ObservedObject private var chat = ChatStore.shared
     @State private var tab = 0
 
     var body: some View {
@@ -607,19 +640,22 @@ struct LiveMeetingView: View {
                     Text(rec.isRecording ? "Recording  \(clock(rec.elapsed))" : rec.status).font(.headline).monospacedDigit()
                     if rec.isWriting { ProgressView().controlSize(.small) }
                     Spacer()
-                    if rec.isRecording {
-                        Meter(icon: "mic.fill", help: "Your microphone (Me)", level: rec.levelMe)
-                        Meter(icon: "speaker.wave.2.fill", help: "Call audio (Them)", level: rec.levelThem)
-                    }
+                }
+                if rec.isRecording || rec.isWriting || rec.notes != nil {
+                    NamesBar(me: chat.userDisplayName, others: rec.attendeeNames,
+                             onMe: { chat.setUserName($0) }, onOthers: { rec.setAttendees($0) })
                 }
                 HStack {
                     MeetingSettings()
                     Spacer()
-                    Picker("", selection: $tab) {
-                        Text("Transcript").tag(0)
-                        Text("Notes").tag(1)
+                    // While recording there is nothing to pick: the listening view stands in for the transcript.
+                    if !rec.isRecording {
+                        Picker("", selection: $tab) {
+                            Text("Transcript").tag(0)
+                            Text("Notes").tag(1)
+                        }
+                        .pickerStyle(.segmented).labelsHidden().frame(width: 200)
                     }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 200)
                 }
                 if rec.isRecording {
                     Text("Recording. Let everyone on the call know.").font(.caption).foregroundStyle(.secondary)
@@ -630,31 +666,178 @@ struct LiveMeetingView: View {
             }
             .padding(16)
             Divider()
-            if tab == 0 { TranscriptView() } else { NotesView() }
+            if rec.isRecording { ListeningView() } else if tab == 0 { TranscriptView() } else { NotesView() }
         }
         .navigationTitle("Meeting")
         .onChange(of: rec.notes) { _, notes in if notes != nil { tab = 1 } }
-        .onChange(of: rec.isRecording) { _, on in if on { tab = 0 } }
+        // After the call, land on the notes (with "writing…" status), not the raw transcript.
+        .onChange(of: rec.isRecording) { _, on in if !on { tab = 1 } }
     }
 }
 
-/// Live input level, shown while recording.
-struct Meter: View {
-    let icon: String
-    let help: String
-    let level: Float
+/// Shown instead of the live transcript while recording. The raw speech-to-text is rough
+/// ("pre C" for "pre-seed") and puts people off; the notes model fixes it after the call.
+/// This view only shows that both sides are being heard.
+struct ListeningView: View {
+    @EnvironmentObject var rec: Recorder
+    @State private var me: [Float] = Array(repeating: 0, count: ListeningView.bars)
+    @State private var them: [Float] = Array(repeating: 0, count: ListeningView.bars)
+    static let bars = 48
+
     var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.2))
-                    Capsule().fill(Color.green).frame(width: g.size.width * CGFloat(min(1, sqrt(Double(level)) * 4)))
-                }
+        VStack(spacing: 28) {
+            Spacer()
+            VStack(spacing: 18) {
+                Wave(label: "You", icon: "mic.fill", color: .accentColor, history: me)
+                Wave(label: "Them", icon: "speaker.wave.2.fill", color: .orange, history: them)
             }
-            .frame(width: 50, height: 5)
+            .frame(maxWidth: 460)
+            VStack(spacing: 4) {
+                Text("Listening").font(.headline)
+                Text("Audio and transcript stay on this Mac. Notes appear when the meeting ends.")
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            Spacer()
         }
-        .help(help)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: rec.elapsed) { _, _ in
+            me = Array(me.dropFirst()) + [rec.levelMe]
+            them = Array(them.dropFirst()) + [rec.levelThem]
+        }
+    }
+}
+
+/// A scrolling level history for one side of the call.
+struct Wave: View {
+    let label: String
+    let icon: String
+    let color: Color
+    let history: [Float]
+    var body: some View {
+        HStack(spacing: 10) {
+            Label(label, systemImage: icon).labelStyle(.titleAndIcon).font(.caption)
+                .foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
+            GeometryReader { g in
+                HStack(alignment: .center, spacing: 3) {
+                    ForEach(history.indices, id: \.self) { i in
+                        Capsule().fill(color.opacity(0.35 + 0.65 * Double(i) / Double(max(1, history.count - 1))))
+                            .frame(height: max(3, g.size.height * Wave.scale(history[i])))
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                .animation(.linear(duration: 0.1), value: history)
+            }
+            .frame(height: 40)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label) audio level")
+    }
+    /// Square-root curve, so quiet speech still moves the bars.
+    static func scale(_ level: Float) -> CGFloat { CGFloat(min(1, sqrt(Double(max(0, level))) * 4)) }
+}
+
+/// Who is in the meeting: the user first, then everyone else. Click a name to change or remove it.
+/// Names come from the calendar event when there is one.
+struct NamesBar: View {
+    let me: String
+    let others: [String]
+    var onMe: (String) -> Void
+    var onOthers: ([String]) -> Void
+    /// -1 = the user, 0..<others.count = that person, others.count = a new person.
+    @State private var editing: Int?
+    @State private var text = ""
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                chip(me.isEmpty ? "You" : me, icon: "person.fill", tint: .accentColor, index: -1)
+                ForEach(Array(others.enumerated()), id: \.offset) { i, name in
+                    chip(name, icon: "person", tint: .orange, index: i)
+                }
+                Button { text = ""; editing = others.count } label: {
+                    Label(others.isEmpty ? "Add who you're meeting" : "Add", systemImage: "plus")
+                }
+                .buttonStyle(.borderless).font(.callout)
+                .popover(isPresented: shown(others.count)) { editor(others.count) }
+            }
+        }
+    }
+
+    private func chip(_ name: String, icon: String, tint: Color, index: Int) -> some View {
+        Button { text = index == -1 ? me : name; editing = index } label: {
+            Label(name, systemImage: icon).font(.callout)
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(tint.opacity(0.14), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(index == -1 ? "Your name. Click to change." : "Click to change or remove")
+        .popover(isPresented: shown(index)) { editor(index) }
+    }
+
+    private func shown(_ index: Int) -> Binding<Bool> {
+        Binding(get: { editing == index }, set: { if !$0 { editing = nil } })
+    }
+
+    private func editor(_ index: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(index == -1 ? "Your name" : index == others.count ? "Add a person" : "Change name").font(.headline)
+            TextField("Name", text: $text).textFieldStyle(.roundedBorder).frame(width: 220)
+                .onSubmit { commit(index) }
+            if index >= 0, others.count + (index == others.count ? 1 : 0) == 1 {
+                Text("With one person, the transcript uses their name instead of \"Them\".")
+                    .font(.caption).foregroundStyle(.secondary).frame(width: 220, alignment: .leading)
+            }
+            HStack {
+                if index >= 0, index < others.count {
+                    Button("Remove", role: .destructive) {
+                        var names = others; names.remove(at: index); editing = nil; onOthers(names)
+                    }
+                }
+                Spacer()
+                Button("Cancel") { editing = nil }
+                Button("Save") { commit(index) }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(12)
+    }
+
+    private func commit(_ index: Int) {
+        let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        editing = nil
+        guard !name.isEmpty else { return }
+        if index == -1 { if name != me { onMe(name) }; return }
+        var names = others
+        if index < names.count { names[index] = name } else { names.append(name) }
+        if names != others { onOthers(names) }
+    }
+}
+
+/// The notes as plain Markdown, for fixing what the model got wrong. What the user saves is what chat,
+/// search and "Send to" use from then on.
+struct NotesEditor: View {
+    @Binding var text: String
+    var onCancel: () -> Void
+    var onSave: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TextEditor(text: $text)
+                .font(.body)
+                .scrollContentBackground(.hidden)
+                .padding(.horizontal, 24).padding(.vertical, 16)
+                .frame(maxWidth: 800)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            HStack {
+                Text("Markdown: # title, ## section, - point").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+                Button("Save", action: onSave).keyboardShortcut("s", modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 24).padding(.vertical, 10)
+        }
     }
 }
 
@@ -692,26 +875,42 @@ struct TranscriptView: View {
 struct NotesView: View {
     @EnvironmentObject var rec: Recorder
     @ObservedObject var prefs = Prefs.shared
+    @State private var editing = false
+    @State private var draft = ""
+
     var body: some View {
+        if editing, let folder = rec.savedFolder {
+            NotesEditor(text: $draft, onCancel: { editing = false }) {
+                do {
+                    try Store.saveNotes(draft, in: folder)
+                    rec.editedNotes = draft
+                    editing = false
+                    rec.reloadMeetings()
+                } catch { rec.error = "Save notes: \(error.localizedDescription)" }
+            }
+        } else {
+            notes
+        }
+    }
+
+    private var notes: some View {
         ScrollView {
-            if let n = rec.notes {
+            if let edited = rec.editedNotes {
+                VStack(alignment: .leading, spacing: 14) {
+                    MarkdownBlock(text: edited)
+                    footer
+                }
+                .padding(20)
+                .frame(maxWidth: 760, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            } else if let n = rec.notes {
                 VStack(alignment: .leading, spacing: 14) {
                     if !rec.isWriting, rec.feedbackFor != nil, rec.feedbackFor == rec.savedFolder {
                         FeedbackBar()
                     }
                     Text(n.title).font(.title2.bold())
                     ForEach(prefs.layout.visible) { s in sectionView(s, n) }
-                    HStack {
-                        Text(rec.notesInfo).font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        if let folder = rec.savedFolder {
-                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
-                        }
-                        Button("Copy as Markdown") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(notesMarkdown(n, attendeeNames: rec.attendeeNames), forType: .string)
-                        }
-                    }
+                    footer
                 }
                 .textSelection(.enabled)
                 .padding(20)
@@ -724,6 +923,25 @@ struct NotesView: View {
         }
     }
 
+    private var footer: some View {
+        HStack {
+            Text(rec.editedNotes == nil ? rec.notesInfo : "Edited by you").font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            if let folder = rec.savedFolder, !rec.isWriting {
+                Button("Edit") {
+                    draft = (try? String(contentsOf: folder.appendingPathComponent("notes.md"), encoding: .utf8)) ?? ""
+                    editing = true
+                }
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+            }
+            Button("Copy as Markdown") {
+                let text = rec.editedNotes ?? rec.notes.map { notesMarkdown($0, attendeeNames: rec.attendeeNames) } ?? ""
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        }
+    }
+
     @ViewBuilder private func sectionView(_ s: NoteSection, _ n: Notes) -> some View {
         let name = prefs.layout.name(s)
         switch s {
@@ -731,7 +949,11 @@ struct NotesView: View {
             if name == NoteSection.summary.defaultName { Text(n.summary) } else {
                 VStack(alignment: .leading, spacing: 6) { Text(name).font(.headline); Text(n.summary) }
             }
-        case .keyPoints: section(name, n.key_points)
+        case .topics:
+            ForEach(Array(n.topics.enumerated()), id: \.offset) { _, t in
+                section(t.heading.isEmpty ? "Notes" : t.heading, t.points)
+            }
+        case .keyPoints: if !n.key_points.isEmpty { section(name, n.key_points) }
         case .decisions: section(name, n.decisions)
         case .actionItems:
             VStack(alignment: .leading, spacing: 6) {
@@ -770,6 +992,10 @@ struct MeetingView: View {
     @State private var includeInBrain: Bool
     @State private var confirmingDelete = false
     @State private var actionResult: String?
+    @State private var attendees: [String] = []
+    @State private var editingNotes = false
+    @State private var draft = ""
+    @ObservedObject private var chat = ChatStore.shared
 
     init(meeting: Meeting, pane: Binding<Pane?>) {
         self.meeting = meeting
@@ -789,6 +1015,14 @@ struct MeetingView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(meeting.title).font(.title.bold()).textSelection(.enabled)
                 Text(dayLabel(meeting.date) + "  ·  " + timeLabel(meeting)).foregroundStyle(.secondary)
+                NamesBar(me: chat.userDisplayName, others: attendees, onMe: { chat.setUserName($0) }) { names in
+                    do {
+                        transcriptText = try Store.setAttendees(names, in: meeting.folder, meName: chat.userDisplayName)
+                        attendees = Store.attendees(in: meeting.folder)
+                        rec.reloadMeetings()
+                    } catch { rec.error = "Names: \(error.localizedDescription)" }
+                }
+                .padding(.top, 6)
             }
             .padding(.horizontal, 28).padding(.top, 20)
             VStack(alignment: .leading, spacing: 3) {
@@ -809,6 +1043,10 @@ struct MeetingView: View {
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 200)
                 Spacer()
+                if tab == 0, !editingNotes {
+                    Button("Edit") { draft = meeting.notes; editingNotes = true }
+                        .help("Change the notes. Chat, search and Send to use your version.")
+                }
                 Button("Copy") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(tab == 0 ? meeting.notes : transcriptText, forType: .string)
@@ -816,7 +1054,9 @@ struct MeetingView: View {
                 if !InferoidExtensions.meetingActions.isEmpty {
                     Menu("Send to") {
                         ForEach(InferoidExtensions.meetingActions) { action in
-                            Button { runAction(action) } label: { Label(action.title, systemImage: action.systemImage) }
+                            if let info = SavedMeetingInfo(folder: meeting.folder), action.isAvailable?(info) ?? true {
+                                Button { runAction(action) } label: { Label(action.title, systemImage: action.systemImage) }
+                            }
                         }
                     }
                     .fixedSize()
@@ -856,6 +1096,15 @@ struct MeetingView: View {
                 .padding(.horizontal, 28)
                 .padding(.vertical, 8)
             }
+            if tab == 0, editingNotes {
+                NotesEditor(text: $draft, onCancel: { editingNotes = false }) {
+                    do {
+                        try Store.saveNotes(draft, in: meeting.folder)
+                        editingNotes = false
+                        rec.reloadMeetings()
+                    } catch { rec.error = "Save notes: \(error.localizedDescription)" }
+                }
+            } else {
             ScrollView {
                 let text = tab == 0 ? meeting.notes : transcriptText
                 if text.isEmpty {
@@ -868,10 +1117,11 @@ struct MeetingView: View {
                         .frame(maxWidth: .infinity)
                 }
             }
+            }
         }
         .navigationTitle(meeting.title)
         .id(meeting.id)
-        .onAppear { transcriptText = meeting.transcript }
+        .onAppear { transcriptText = meeting.transcript; attendees = Store.attendees(in: meeting.folder) }
         .alert(actionResult ?? "", isPresented: Binding(get: { actionResult != nil }, set: { if !$0 { actionResult = nil } })) {
             Button("OK") { actionResult = nil }
         }
@@ -1064,11 +1314,17 @@ private struct GetStartedCard: View {
     @AppStorage("home.getStarted.hidden") private var hidden = false
 
     private struct Step: Identifiable {
-        let id: String; let title: String; let detail: String; let done: Bool; let action: String?; let run: (() -> Void)?
+        let id: String; let title: String; let detail: String; let done: Bool; let action: String?; let run: (@MainActor () -> Void)?
     }
 
     private var steps: [Step] {
-        [
+        if let custom = InferoidExtensions.homeChecklistItems {
+            return custom.map { item in
+                Step(id: item.id, title: item.title, detail: item.detail, done: item.done(),
+                     action: item.buttonTitle, run: item.action)
+            }
+        }
+        return [
             Step(id: "calendar", title: "Connect your calendar", detail: "Names the people in your meetings and prepares a brief before each one.",
                  done: calendarConnected, action: "Connect", run: { Task { calendarConnected = await MeetingCalendar.connect() } }),
             Step(id: "assistant", title: "Meet your assistant", detail: "A one-minute intro so it knows what to call you.",
@@ -1090,7 +1346,7 @@ private struct GetStartedCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("Get started").font(.headline)
-                    Text("\(list.filter(\.done).count) of \(list.count - 1) done").font(.caption).foregroundStyle(.secondary)
+                    Text("\(list.filter(\.done).count) of \(list.count) done").font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     if remaining == 0 { Button("Hide") { hidden = true }.buttonStyle(.borderless) }
                 }

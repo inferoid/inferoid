@@ -102,7 +102,7 @@ struct NotesConfig: Decodable {
     static func serverArguments(_ c: NotesConfig) -> [String] {
         // --cache-ram caps the prompts llama-server keeps in RAM for reuse (default 8 GB pushed a 24 GB Mac to critical
         // memory pressure); 2 GB still holds a whole chat thread.
-        var args = ["-m", c.base ?? "", "--port", String(c.port ?? 8090), "-c", "32768", "-np", "1", "--cache-ram", "2048"]
+        var args = ["-m", c.base ?? "", "--host", "127.0.0.1", "--port", String(c.port ?? 8090), "-c", "32768", "-np", "1", "--cache-ram", "2048"]
         for adapter in c.adapters { args += ["--lora", adapter.file] }
         args.append("--lora-init-without-apply")
         return args
@@ -176,8 +176,11 @@ final class ModelManager {
         while Date() < deadline {
             if await serverUp(model) { return }
             if let p = processes[model], !p.isRunning {
+                let sandboxNote = ModelSandbox.enabled
+                    ? " If the log mentions \"deny\" or \"Operation not permitted\", the model sandbox blocked it: please send feedback."
+                    : ""
                 throw NSError(domain: "Models", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                    "\(name) stopped while loading. See ~/inferoid-notes/\(logName(model))"])
+                    "\(name) stopped while loading. See ~/inferoid-notes/\(logName(model))." + sandboxNote])
             }
             try await Task.sleep(nanoseconds: 1_000_000_000)
         }
@@ -260,6 +263,7 @@ final class ModelManager {
         } else if let c = config {
             try configure(p, notes: c)
         } else { return }
+        if ModelSandbox.enabled, let port = endpoint(model)?.port { try ModelSandbox.wrap(p, port: port) }
         let log = NotesConfig.home.appendingPathComponent(logName(model))
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let handle = try FileHandle(forWritingTo: log)

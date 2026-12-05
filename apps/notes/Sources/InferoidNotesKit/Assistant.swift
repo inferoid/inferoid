@@ -58,7 +58,12 @@ enum AssistantIntro {
     static let questionCount = 4
     static let emojis = ["✨", "🦉", "🌱", "🧭", "🪐", "🦊", "🌊", "🔭"]
 
-    static let opening = """
+    static var opening: String { InferoidExtensions.assistantOpening ?? openingProvider?() ?? defaultOpening }
+    static var capabilities: String { InferoidExtensions.assistantCapabilities ?? capabilitiesProvider?() ?? "meetings, people, books, media, trips and journal" }
+    static var openingProvider: (() -> String)?
+    static var capabilitiesProvider: (() -> String)?
+
+    private static let defaultOpening = """
     Hey 👋 I just came online on your Mac. I'm your private assistant: I can read your meetings, people, books, media, trips and journal, and none of it leaves this Mac.
 
     Let's make this yours. First: what would you like to call me?
@@ -91,7 +96,7 @@ enum AssistantIntro {
             profile.step = questionCount
             let mark = (profile.useEmoji ?? true) ? " \(profile.emoji)" : ""
             if saved.isEmpty {
-                return "Got it, \(profile.callMe).\(mark)\n\nYour Brain is empty so far. Drop a book, article or video link into Library, add a trip in Travels, or record a meeting. Then ask me what it all says about you."
+                return "Got it, \(profile.callMe).\(mark)\n\nYour Brain is empty so far. Add something I can read—\(capabilities)—or record a meeting. Then ask me about it."
             }
             let named = saved.prefix(2).map { "\u{201C}\($0)\u{201D}" }.joined(separator: " and ")
             let more = saved.count > 2 ? " and \(saved.count - 2) more" : ""

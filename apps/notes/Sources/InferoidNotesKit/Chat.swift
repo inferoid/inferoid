@@ -54,6 +54,9 @@ public final class ChatStore: ObservableObject {
 
     @Published public private(set) var threads: [ChatThread] = []
     @Published public private(set) var busyThread: UUID?
+    /// A web search waiting for the user's OK: the exact words that would leave the Mac.
+    @Published private(set) var pendingSearch: PendingSearch?
+    private var searchApproval: CheckedContinuation<String?, Never>?
     @Published public var error: String?
     private var task: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
@@ -90,6 +93,18 @@ public final class ChatStore: ObservableObject {
     // MARK: Assistant chat
 
     @Published private(set) var profile = AssistantProfile.load()
+    public var assistantIsOnboarded: Bool { profile.isOnboarded }
+
+    /// The user's own name, shown at the top of meetings. Changing it there updates the profile the chat uses.
+    /// callMe, not userName: during the intro userName holds the whole answer ("I'm Sara Lee, call me Sara").
+    var userDisplayName: String { profile.callMe }
+    func setUserName(_ name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        profile.userName = name
+        profile.callMe = name
+        profile.save()
+    }
 
     /// The assistant's own chat always exists and opens with its introduction.
     private func ensureAssistantThread() {
@@ -204,7 +219,26 @@ public final class ChatStore: ObservableObject {
         threads[i].updated = Date()
     }
 
+    /// The user's answer to a pending web search: the words to search (possibly edited), or nil to not search.
+    func answerSearch(_ query: String?) {
+        let words = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let waiting = searchApproval
+        searchApproval = nil; pendingSearch = nil
+        waiting?.resume(returning: words.isEmpty ? nil : words)
+    }
+
+    /// Asks before `query` leaves the Mac (Settings > Internet > Ask before each search, on by default).
+    private func approveSearch(_ query: String, thread: UUID) async -> String? {
+        guard ResearchPrefs.askEachTime else { return query }
+        answerSearch(nil)  // an older request still open: it is not searched
+        return await withCheckedContinuation { continuation in
+            searchApproval = continuation
+            pendingSearch = PendingSearch(thread: thread, query: query)
+        }
+    }
+
     func stop() {
+        answerSearch(nil)
         task?.cancel()
         task = nil
         busyThread = nil
@@ -254,7 +288,7 @@ public final class ChatStore: ObservableObject {
                     answer = researched
                 } else {
                     // A refusal ("I can't summarize…") is hidden as soon as it starts: the app will look it up instead.
-                    let hideRefusals = ResearchPrefs.enabled && person == nil && !Self.asksAboutUser(question) && Research.wantsWorldFacts(question)
+                    let hideRefusals = ResearchPrefs.enabled && !Self.asksAboutLocalMaterial(question) && person == nil && !Self.asksAboutUser(question) && Research.wantsWorldFacts(question)
                     answer = try await Summarizer.chat(system: system, turns: turns, model: model, maxTokens: Self.replyTokens) { partial in
                         Task { @MainActor in
                             let visible = Self.visibleText(partial)
@@ -263,8 +297,11 @@ public final class ChatStore: ObservableObject {
                     }
                     if let researched = try await self.research(question: question, answer: answer, history: history, turnPrompt: turnPrompt,
                                                                 system: system, model: model, thread: id, reply: replyID,
-                                                                autoSearch: person == nil) {
+                                                                autoSearch: person == nil && !Self.asksAboutLocalMaterial(question)) {
                         answer = researched
+                    }
+                    if !ResearchPrefs.enabled, person == nil, !Self.asksAboutUser(question), !Self.asksAboutLocalMaterial(question) {
+                        answer = Self.withSearchOffNote(question: question, answer: answer)
                     }
                 }
                 let parsed = Self.parseAction(answer)
@@ -297,12 +334,25 @@ public final class ChatStore: ObservableObject {
     }
 
     static let checkingOnline = "Good question, let me check online…"
+    static let searchOffNote = "That needs a web search. Web search is off by default so nothing leaves your Mac; you can turn it on in Settings > Internet."
+
+    /// Web search is off: a reply that asked for a search or said it doesn't know becomes the note on how to turn it on;
+    /// a question that plainly wants the web (search, weather, news, prices) gets the note added after the reply.
+    static func withSearchOffNote(question: String, answer: String) -> String {
+        if answer.contains("Settings > Internet") { return answer }
+        let visible = visibleText(answer).trimmingCharacters(in: .whitespacesAndNewlines)
+        if Research.searchRequest(in: answer) != nil || visible.isEmpty
+            || (Research.wantsWorldFacts(question) && Research.declined(visible)) { return searchOffNote }
+        if Research.wantsTheWeb(question) { return visible + "\n\n" + searchOffNote }
+        return answer
+    }
+    static let waitingForSearchOK = "This needs a web search. Check the search words below."
 
     /// When the reply asked for a search, or said the records don't have it, look the question up (Wikipedia first),
     /// read the top pages and answer again from them. Returns nil when no research was done.
     /// "tell me more" right after a web answer: search the same subject again for pages not used yet.
     static func webFollowUp(_ question: String, history: [ChatMessage]) -> (query: String, used: Set<String>)? {
-        guard ResearchPrefs.enabled, Research.isFollowUp(question),
+        guard ResearchPrefs.enabled, !asksAboutLocalMaterial(question), Research.isFollowUp(question),
               let last = history.last(where: { $0.role == "assistant" }),
               let query = last.sources.first(where: { $0.hasPrefix("webquery|") }).map({ String($0.dropFirst(9)) }) else { return nil }
         let used = Set(history.flatMap(\.sources).compactMap { ResearchPage.parse(sourceID: $0)?.url.absoluteString })
@@ -312,7 +362,7 @@ public final class ChatStore: ObservableObject {
     private func research(question: String, answer: String, history: [ChatMessage], turnPrompt: String, system: String,
                           model: String, thread id: UUID, reply replyID: UUID,
                           followUp: (query: String, used: Set<String>)? = nil, autoSearch: Bool = true) async throws -> String? {
-        guard ResearchPrefs.enabled, !Self.asksAboutUser(question) else { return nil }
+        guard ResearchPrefs.enabled, !Self.asksAboutUser(question), !Self.asksAboutLocalMaterial(question) else { return nil }
         let asked = Research.searchRequest(in: answer)
         // Searching after a reply that hedged is only for questions about the world; a judgement call keeps its answer.
         let fallback = autoSearch && Research.wantsWorldFacts(question) && (Research.declined(answer) || Research.citesWebWithoutSearch(answer))
@@ -322,8 +372,15 @@ public final class ChatStore: ObservableObject {
         }
         // Search words come from the question (or the model's own search block), never from a model-written sentence.
         let items = CollectionStore.brainItems()
-        let query = followUp?.query ?? Research.enrich(asked ?? Research.query(from: question), question: question, items: items)
-        guard !query.isEmpty else { return nil }
+        let proposed = followUp?.query ?? Research.enrich(asked ?? Research.query(from: question), question: question, items: items)
+        guard !proposed.isEmpty else { return nil }
+        setText(id, replyID, Self.waitingForSearchOK)
+        guard let approved = await approveSearch(proposed, thread: id), !Task.isCancelled else {
+            Research.log(["question": question, "query": proposed, "decision": "user did not approve the search"])
+            // The first reply was only a search request: say so. Otherwise keep the reply it already wrote.
+            return asked != nil ? "That needs a web search, and nothing was searched. My records on this Mac don't have it." : nil
+        }
+        let query: String = approved
         setText(id, replyID, Self.checkingOnline)
         let pages = await Research.search(query, excluding: followUp?.used ?? [])
         Research.log(["question": question, "firstReply": String(answer.prefix(400)),
@@ -436,7 +493,13 @@ public final class ChatStore: ObservableObject {
         ask to revisit it.
         A fact marked "replaced" is an earlier version: answer with the newer one.
         In transcript excerpts, "you (the user)" is the person on this Mac and "the other person" is the call participant.
+        You are software on their Mac: you have no work, plans, life or feelings of your own. Asked how you are, say in one
+        short line that you're ready to help, then ask what they need. Never describe the user's work or meetings as yours.
+        The capabilities available in this edition are: \(AssistantIntro.capabilities).
         """
+        if !ResearchPrefs.enabled {
+            s += "\nWeb search is off on this Mac. When the user wants current or outside facts (news, weather, prices, a web search) that the excerpts don't contain, say in one line that this needs a web search, which is off by default, and that they can turn it on in Settings > Internet. Never make up current facts.\n"
+        }
         if ResearchPrefs.enabled {
             s += "\nIf the user wants facts about the world (a book's ideas, a place, a public figure, news, how something works) that the excerpts don't contain, reply with only a search block and nothing else:\n```search\n<short query naming the subject>\n```\nThe app will look it up online and give you the pages.\n"
         }
@@ -500,11 +563,14 @@ public final class ChatStore: ObservableObject {
     static func evidence(for question: String, history: [ChatMessage], meetings: [Meeting], projects: [Project] = [], project: Project? = nil) -> (hits: [Hit], sourceHits: [SourceHit], text: String, hashes: [String: String]) {
         let aboutMe = asksAboutUser(question) ? personalDigest(meetings: meetings) : ""
         guard needsRecords(question) else { return ([], [], aboutMe, [:]) }
+        // Files in app-registered document folders (for example a Library) are searched in every chat.
+        let folderDocuments = InferoidExtensions.registeredDocumentFolders.flatMap { SourceRegistry.documents(in: $0.url, label: $0.label) }
         let documents: [BrainSourceDocument]
         if let project {
-            documents = ProjectStore.documents(for: project, includedOnly: false)
+            documents = ProjectStore.documents(for: project, includedOnly: false) + folderDocuments
         } else {
-            documents = Brain.sourceDocuments(meetings: meetings, projects: projects)
+            let base = Brain.sourceDocuments(meetings: meetings, projects: projects)
+            documents = base + folderDocuments.filter { doc in !base.contains { $0.sourceID == doc.sourceID } }
         }
         let hashes = Dictionary(documents.map { ($0.sourceID, fingerprint($0.textChunks)) }, uniquingKeysWith: { first, _ in first })
         // A source already in the thread is not sent again, unless it changed since (then the new text goes in).
@@ -515,7 +581,28 @@ public final class ChatStore: ObservableObject {
                 sent.insert(id)
             }
         }
-        let sourceHits = Brain.searchSources(question, in: documents).filter { !sent.contains($0.sourceID) }
+        var sourceHits = Brain.searchSources(question, in: documents).filter { !sent.contains($0.sourceID) }
+        if asksAboutLocalMaterial(question) {
+            let localDocuments = folderDocuments
+            let explicitDocument = question.range(of: #"(?i)\b(my\s+(doc|document|file|resume|pdf)|the\s+(doc|document|file)|this\s+pdf|in\s+my\s+library|file\s+i\s+uploaded)\b"#, options: .regularExpression) != nil
+            if explicitDocument && localDocuments.count <= 5 {
+                sourceHits += localDocuments.filter { document in !sourceHits.contains { $0.sourceID == document.sourceID } }
+                    .map { SourceHit(sourceID: $0.sourceID, kind: $0.sourceKind, title: $0.sourceTitle, date: $0.sourceDate, score: 0, snippet: $0.textChunks.first ?? "") }
+            }
+        }
+        // A question naming someone you met ("the meeting with Issac"): that meeting goes first, whole, with who "Them" was.
+        // Keyword search alone missed it when the notes say "Them" and only the attendees line names the person.
+        let named = meetingsNaming(question, in: meetings.filter(\.includeInBrain)).filter { !sent.contains($0.meeting.sourceID) }.prefix(3)
+        for match in named.reversed() {
+            sourceHits.removeAll { $0.sourceID == match.meeting.sourceID }
+            sourceHits.insert(SourceHit(sourceID: match.meeting.sourceID, kind: match.meeting.sourceKind, title: match.meeting.title,
+                                        date: match.meeting.date, score: .greatestFiniteMagnitude, snippet: ""), at: 0)
+        }
+        let peopleNote = named.map { match -> String in
+            let who = match.people.joined(separator: ", ")
+            let them = match.people.count == 1 ? " In its notes and transcript, \"Them\" is \(who)." : ""
+            return "The meeting \"\(match.meeting.title)\" on \(match.meeting.date) was with \(who).\(them)\n"
+        }.joined()
         let hits = Brain.search(question, in: meetings.filter(\.includeInBrain), limit: 4).filter { !sent.contains($0.meeting.sourceID) }
         let brainFacts: [BrainFactHit] = {
             guard let brain = try? BrainStore() else { return [] }
@@ -523,9 +610,44 @@ public final class ChatStore: ObservableObject {
         }()
         let personDetails = (try? BrainStore().personDetailsForChat(question)) ?? []
         let given = history.compactMap(\.prompt).joined()
-        return (hits, sourceHits, aboutMe + evidenceText(question: question, sourceHits: sourceHits, sources: documents,
+        var wholeDocuments: Set<String> = asksAboutLocalMaterial(question)
+            ? Set(sourceHits.map(\.sourceID).filter { id in folderDocuments.contains { $0.sourceID == id } }) : []
+        wholeDocuments.formUnion(named.map(\.meeting.sourceID))
+        return (hits, sourceHits, aboutMe + peopleNote + evidenceText(question: question, sourceHits: sourceHits, sources: documents, wholeDocuments: wholeDocuments,
                                                          brainFacts: brainFacts.filter { !given.contains(factLine($0)) },
                                                          personDetails: personDetails), hashes)
+    }
+
+    /// Meetings whose saved attendees the question names, newest first. A typo of one letter still matches
+    /// ("issac" finds Isaac) for names of 4+ letters; first or last name alone is enough.
+    nonisolated static func meetingsNaming(_ question: String, in meetings: [Meeting]) -> [(meeting: Meeting, people: [String])] {
+        let words = Set(question.lowercased().split { !$0.isLetter }.map(String.init).filter { $0.count >= 3 && !Brain.stopwords.contains($0) })
+        guard !words.isEmpty else { return [] }
+        return meetings.compactMap { meeting -> (meeting: Meeting, people: [String])? in
+            let people = Store.attendees(in: meeting.folder)
+            let named = people.contains { person in
+                person.lowercased().split { !$0.isLetter }.map(String.init).contains { part in
+                    words.contains { word in word == part || (part.count >= 4 && word.count >= 4 && editDistance(word, part) <= 1) }
+                }
+            }
+            return named ? (meeting, people) : nil
+        }.sorted { $0.meeting.date > $1.meeting.date }
+    }
+
+    /// Levenshtein distance (insert, delete, replace one letter).
+    nonisolated static func editDistance(_ a: String, _ b: String) -> Int {
+        let a = Array(a), b = Array(b)
+        if a.isEmpty || b.isEmpty { return max(a.count, b.count) }
+        var row = Array(0...b.count)
+        for i in 1...a.count {
+            var previous = row[0]; row[0] = i
+            for j in 1...b.count {
+                let current = row[j]
+                row[j] = min(row[j] + 1, row[j - 1] + 1, previous + (a[i - 1] == b[j - 1] ? 0 : 1))
+                previous = current
+            }
+        }
+        return row[b.count]
     }
 
     /// Stable across launches (FNV-1a), unlike `hashValue`.
@@ -542,6 +664,10 @@ public final class ChatStore: ObservableObject {
                        options: .regularExpression) != nil
     }
 
+    nonisolated static func asksAboutLocalMaterial(_ question: String) -> Bool {
+        question.range(of: #"(?i)\b((my|the|this)\s+(doc|docs|document|documents|file|files|resume|cv|pdf|report|contract|deck|presentation|spreadsheet)|in\s+(my\s+|the\s+)?library|files?\s+i\s+(uploaded|added))\b"#, options: .regularExpression) != nil
+    }
+
     /// What the user has added, for the end of the introduction.
     static func savedTitles(meetings: [Meeting]) -> [String] {
         CollectionStore.brainItems().map(\.title).filter { !$0.isEmpty }
@@ -554,12 +680,10 @@ public final class ChatStore: ObservableObject {
     /// in the Brain), so personal questions draw on all of it.
     static func personalDigest(meetings: [Meeting] = [], budget: Int = 7_000) -> String {
         var s = """
-        The user is asking about themselves. Answer as a short portrait, not a list: what the items below suggest about who
-        they are, what they care about and how they think. Read their notes for feeling (an excited note means they love it).
-        Make inferences, mark them as guesses ("looks like", "I'd guess"), and cite the item behind each one. Don't repeat
-        the list back. End with one question that would help you know them better.
+        Context about the user, from their profile and the items they saved on this Mac. Use only what helps with what
+        they actually asked; their own notes show how they feel about each item. Mark inferences as guesses and cite the
+        item behind each one.
 
-        About the user (from their profile and the items they saved on this Mac):
 
         """
         let about = ChatStore.shared.profile.aboutSection
@@ -621,7 +745,7 @@ public final class ChatStore: ObservableObject {
         // ("what do you remember about the budget?") still searches.
         let smallTalkWords: Set<String> = [
             "a", "about", "afternoon", "all", "am", "an", "and", "are", "assistant", "bye", "can", "do", "doing", "evening",
-            "fine", "for", "going", "good", "great", "hello", "help", "helpful", "hey", "hi", "how", "i", "inferoid", "is",
+            "been", "everything", "feel", "feeling", "fine", "for", "going", "good", "has", "have", "life", "things", "with", "great", "hello", "help", "helpful", "hey", "hi", "how", "i", "inferoid", "is",
             "it", "me", "morning", "much", "my", "name", "nice", "night", "ok", "okay", "please", "so", "tell", "thank",
             "thanks", "that", "the", "there", "to", "today", "up", "very", "well", "what", "who", "yo", "you", "your",
             "yourself"
@@ -647,10 +771,12 @@ public final class ChatStore: ObservableObject {
     }
 
     static func evidenceText(question: String, hits: [Hit] = [], sourceHits: [SourceHit] = [], sources: [any BrainSource] = [],
+                             wholeDocuments: Set<String> = [],
                              brainFacts: [BrainFactHit] = [], personDetails: [BrainPersonSearchHit] = []) -> String {
         var s = ""
         if !sourceHits.isEmpty {
-            s += "Local source excerpts that may help:\n" + Brain.context(for: question, sourceHits: sourceHits, sources: sources, budget: evidenceBudget) + "\n"
+            s += "Local source excerpts that may help:\n" + Brain.context(for: question, sourceHits: sourceHits, sources: sources, budget: evidenceBudget,
+                                                                          wholeDocuments: wholeDocuments) + "\n"
         } else if !hits.isEmpty {
             s += "Meeting excerpts that may help:\n" + Brain.context(for: question, hits: hits, budget: evidenceBudget) + "\n"
         }
@@ -788,6 +914,9 @@ struct ChatView: View {
                                        cancel: { store.cancel(message.id, in: threadID) })
                                 .id(message.id)
                         }
+                        if let pending = store.pendingSearch, pending.thread == threadID {
+                            SearchApprovalCard(pending: pending) { store.answerSearch($0) }
+                        }
                         if let error = store.error, !busy {
                             Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                         }
@@ -863,6 +992,39 @@ struct ChatView: View {
         typing?.cancel()
         draft = ""
         store.send(text, in: threadID, model: chatModel, meetings: rec.meetings, projects: projectStore.projects, project: project, person: person)
+    }
+}
+
+/// A web search the model asked for, shown before anything leaves the Mac.
+struct PendingSearch: Identifiable, Equatable {
+    let id = UUID()
+    let thread: UUID
+    let query: String
+}
+
+/// "Search the web for …?" with the exact words, editable. Nothing is sent until the user presses Search.
+struct SearchApprovalCard: View {
+    let pending: PendingSearch
+    let answer: (String?) -> Void
+    @State private var words = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Search the web?", systemImage: "network").font(.headline)
+            Text("Only these words go to the search engine. Edit them if they include anything private.")
+                .font(.caption).foregroundStyle(.secondary)
+            TextField("Search words", text: $words).textFieldStyle(.roundedBorder).onSubmit { answer(words) }
+            HStack {
+                Button("Search") { answer(words) }.buttonStyle(.borderedProminent)
+                    .disabled(words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Don't search") { answer(nil) }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.orange.opacity(0.5)))
+        .onAppear { words = pending.query }
+        .onChange(of: pending) { _, new in words = new.query }
     }
 }
 
@@ -968,10 +1130,13 @@ struct MessageRow: View {
     /// The links under the answer already name its sources, so "[Web: …]", "[Meeting: …]" and "Source:" lines are
     /// removed from the text shown (the saved text keeps them, so the model still sees its citations).
     static func withoutCitations(_ text: String) -> String {
-        var out = text.replacingOccurrences(of: #"\s*\[(Web|Meeting|Library|Book|Article|Media|Trip|Journal|Project|Source|Personal details)[^\]]*\](,?\s*(and\s*)?)?"#,
+        var out = text.replacingOccurrences(of: #"\s*\[(Web|Meeting|Library|Book|Article|Media|Trip|Journal|Project|Source|Personal)[^\]]*\](,?\s*(and\s*)?(?=\[))?"#,
                                             with: " ", options: .regularExpression)
         out = out.replacingOccurrences(of: #"(?m)^\s*(Sources?|Pages used)\s*:\s*$"#, with: "", options: .regularExpression)
         out = out.replacingOccurrences(of: #"[ \t]+([.,;:])"#, with: "$1", options: .regularExpression)
+        // What a removed citation leaves behind: "word — — more" and "technical:." read as typos.
+        out = out.replacingOccurrences(of: #"—\s*—"#, with: "—", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"[:;,]+\."#, with: ".", options: .regularExpression)
         out = out.replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
         out = out.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
