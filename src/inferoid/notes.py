@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 APP_ZIP = "Inferoid.zip"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.8.0"  # must match apps/notes/Info.plist; tests/test_notes.py checks it
 # Default downloads: the app from this repo's GitHub release, the model from Hugging Face (pinned revision).
 APP_BASE = f"https://github.com/inferoid/inferoid/releases/download/notes-v{APP_VERSION}"
 HF_REPOS = {  # model -> (Hugging Face repo, pinned revision)

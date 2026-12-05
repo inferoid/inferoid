@@ -392,3 +392,12 @@ def test_fetch_resumes_a_dropped_download(tmp_path, monkeypatch):
     assert path.read_bytes() == body
     assert seen[0] is None and seen[1] == "bytes=300000-"
     assert not (tmp_path / "w.bin.part").exists()
+
+
+def test_cli_installs_the_app_version_in_the_repo():
+    """`inferoid add notes` downloads notes-v<APP_VERSION>: it must be the version this repo's app is released as."""
+    import plistlib
+    from pathlib import Path
+
+    plist = Path(__file__).resolve().parents[1] / "apps" / "notes" / "Info.plist"
+    assert notes.APP_VERSION == plistlib.loads(plist.read_bytes())["CFBundleShortVersionString"]
