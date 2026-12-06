@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import tarfile
+from pathlib import Path
 
 from inferoid import models, notes, setup
 
@@ -113,8 +114,39 @@ def test_install_llama_pins_server_and_base(tmp_path, monkeypatch):
                          apps_dir=tmp_path, runtime="llama") == 0
     cfg = notes.installed()
     assert cfg["runtime"] == "llama" and cfg["port"] == 8090 and cfg["adapters"] == []
-    assert cfg["server"].endswith("/llama-b12600/llama-server") and cfg["base"].endswith(notes.LLAMA_BASE)
+    assert cfg["server"].endswith(f"/llama-{notes.LLAMA_RELEASE_TAG}/llama-server") and cfg["base"].endswith(notes.LLAMA_BASE)
     assert not any("mlx-lm" in part for cmd in cmds for part in cmd)
+
+
+def test_install_qwen4_writes_its_server_flags(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    src = _llama_source(tmp_path)
+    for name, _ in notes.QWEN4_FILES:
+        (src / name).write_bytes(name.encode())
+    monkeypatch.setenv("INFEROID_NOTES_SOURCE", str(src))
+    monkeypatch.setattr(notes, "LLAMA_ARCHIVE_SHA256", hashlib.sha256((src / notes.LLAMA_ARCHIVE).read_bytes()).hexdigest())
+    monkeypatch.setattr(notes, "QWEN4_FILES", [(n, hashlib.sha256(n.encode()).hexdigest()) for n, _ in notes.QWEN4_FILES])
+    monkeypatch.setattr(notes, "free_disk_gb", lambda path: 5.0)
+
+    def fetcher(source, name, dest):
+        return notes.fetch(str(src), name, dest)
+
+    lines = []
+    assert notes.install({"ram_gb": 16}, lines.append, fetcher=fetcher, run=lambda cmd: 0, apps_dir=tmp_path,
+                         runtime="qwen4") == 1 and "24 GB" in lines[-1]
+    assert notes.install({"ram_gb": 24}, lines.append, fetcher=fetcher, run=lambda cmd: 0, apps_dir=tmp_path,
+                         runtime="qwen4") == 1 and "disk space" in lines[-1]   # the disk-full case seen on a real Mac
+    monkeypatch.setattr(notes, "free_disk_gb", lambda path: 100.0)
+    from inferoid import brain
+    brain.config_path().parent.mkdir(parents=True, exist_ok=True)
+    brain.config_path().write_text("{}")   # an earlier Inkling install
+    lines.clear()
+    assert notes.install({"ram_gb": 24}, lines.append, fetcher=fetcher, run=lambda cmd: 0, apps_dir=tmp_path) == 0  # 24 GB default
+    assert any(notes.COMPARE_URL in x for x in lines) and not brain.config_path().exists()
+    cfg = notes.installed()
+    assert cfg["runtime"] == "llama" and cfg["base"].endswith(notes.QWEN4_FILES[0][0])
+    assert (Path(cfg["base"]).parent / notes.QWEN4_FILES[1][0]).exists()
+    assert cfg["server_args"][:2] == ["-ot", "per_layer_token_embd=CPU"] and cfg["reasoning_effort"] == "off"
 
 
 def test_cli_accepts_llama_runtime():
@@ -320,10 +352,10 @@ def test_brain_uninstall_keeps_the_notes_app(tmp_path, monkeypatch):
     assert not brain.root().exists() and brain.installed() is None and notes.installed() == {}
 
 
-def test_install_24gb_macs_get_inkling_as_their_one_model(tmp_path, monkeypatch):
+def test_install_24gb_macs_can_choose_inkling_as_their_one_model(tmp_path, monkeypatch):
     from inferoid import brain
     _env(tmp_path, monkeypatch)
-    assert notes.fit_line({"ram_gb": 24}).startswith("inkling-2-mini")
+    assert notes.fit_line({"ram_gb": 24}).startswith("qwen4-35b-a3b") and "--runtime inkling" in notes.fit_line({"ram_gb": 24})
     assert notes.fit_line({"ram_gb": 16}).startswith("inferoid-notes-e4b")
     src, sums = _brain_pack(tmp_path)
     monkeypatch.setattr(brain, "PACK_FILES", sums)
@@ -346,7 +378,8 @@ def test_install_24gb_macs_get_inkling_as_their_one_model(tmp_path, monkeypatch)
     def fetcher(src_, name, dest):
         return notes.fetch(str(src if name in sums else app), name, dest)
 
-    rc = notes.install({"ram_gb": 24}, lines.append, fetcher=fetcher, run=run, apps_dir=tmp_path)
+    assert notes.install({"ram_gb": 16}, lines.append, fetcher=fetcher, run=run, apps_dir=tmp_path, runtime="inkling") == 1
+    rc = notes.install({"ram_gb": 24}, lines.append, fetcher=fetcher, run=run, apps_dir=tmp_path, runtime="inkling")
     assert rc == 0, lines
     assert notes.installed()["runtime"] == "inkling" and brain.installed()["runtime"] == "g13"
     assert not any("mlx-lm" in " ".join(c) for c in cmds)  # no Gemma notes model or its server on this tier

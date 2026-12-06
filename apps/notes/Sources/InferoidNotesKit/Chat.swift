@@ -24,6 +24,9 @@ public struct ChatMessage: Identifiable, Codable, Hashable {
     /// For a user message: exactly what the model was sent for this turn (records + question). Later turns resend it
     /// unchanged so the server's cache still matches. Missing in chats saved before 0.7.
     public var prompt: String?
+    /// For a user message sent with the records as their own message (llama.cpp models on 24 GB Macs, see
+    /// `ChatStore.evidenceAsOwnMessage`): those records. Later turns resend them as the same separate message.
+    public var evidence: String?
     /// Fingerprint of each source's text when it was sent, so a source edited later is sent again (automatic resync).
     public var sourceHashes: [String: String]?
 
@@ -69,6 +72,10 @@ public final class ChatStore: ObservableObject {
     /// for every model; with full records Inkling scored 67.5 vs E4B 46.0. So the budget stays; reading the records
     /// while the user types hides the time.
     static let evidenceBudget = 12_000
+    /// 24 GB Macs: records not read ahead while typing are cut to this per section (~2,200 tokens in all), so the first
+    /// word stays under 8 s (owner, 12-06) at Qwen4's ~320 tokens/s prompt reading on an M4. Read-ahead records keep the
+    /// full budget, so typed questions lose nothing.
+    static let unreadEvidenceBudget = 4_400
     /// Oldest turns are dropped once the thread passes this (~10K tokens), leaving room for the reply.
     static let threadBudget = 40_000
 
@@ -255,20 +262,31 @@ public final class ChatStore: ObservableObject {
         if profile.isOnboarded, let emoji = AssistantIntro.emojiPreference(in: question) { profile.useEmoji = emoji; profile.save() }
         let history = before.messages
         // In a chat about a person, "what does he like?" still searches for that person.
-        let evidenceResult = Self.evidence(for: person.map { question + " " + $0 } ?? question, history: history, meetings: meetings, projects: projects, project: project)
+        let searchText = person.map { question + " " + $0 } ?? question
+        var evidenceResult = Self.evidence(for: searchText, history: history, meetings: meetings, projects: projects, project: project)
+        // 24 GB Macs: records the model did not read while the user typed are cut, to keep the first word under 8 s.
+        let readAhead = prefetchTask != nil && prefetchKey == Self.prefetchKey(model, history, evidenceResult.text)
+        if MacTier.is24GB && !readAhead {
+            evidenceResult = Self.evidence(for: searchText, history: history, meetings: meetings, projects: projects, project: project,
+                                           budget: Self.unreadEvidenceBudget)
+        }
         let sourceHits = evidenceResult.sourceHits
         let evidence = evidenceResult.text
-        let turnPrompt = evidence + Self.question(question)
+        let ownMessage = Self.evidenceAsOwnMessage(model) && !evidence.isEmpty
+        let fullPrompt = evidence + Self.question(question)
+        let turnPrompt = ownMessage ? Self.question(question) : fullPrompt
         var reply = ChatMessage(role: "assistant", text: "", sources: sourceHits.map(\.sourceID))
         reply.sourceHashes = evidenceResult.hashes.filter { id, _ in sourceHits.contains { $0.sourceID == id } }
         update(id) { t in
             if t.messages.isEmpty { t.title = String(question.prefix(50)) }
-            t.messages.append(ChatMessage(role: "user", text: question, prompt: turnPrompt))
+            var asked = ChatMessage(role: "user", text: question, prompt: turnPrompt)
+            if ownMessage { asked.evidence = evidence }
+            t.messages.append(asked)
             t.messages.append(reply)
         }
         busyThread = id
         let system = Self.systemPrompt(tools: InferoidExtensions.chatTools, project: project, person: person)
-        let turns = Self.turns(history) + [ChatTurn(role: "user", text: turnPrompt)]
+        let turns = Self.turns(history) + (ownMessage ? [ChatTurn(role: "user", text: evidence)] : []) + [ChatTurn(role: "user", text: turnPrompt)]
         let replyID = reply.id
         // A read started while typing that covers the same records finishes first (the server has one slot); any other
         // is stale and stops.
@@ -283,7 +301,7 @@ public final class ChatStore: ObservableObject {
                 self.setText(id, replyID, "")
                 var answer = ""
                 let followUp = Self.webFollowUp(question, history: history)
-                if let followUp, let researched = try await self.research(question: question, answer: "", history: history, turnPrompt: turnPrompt,
+                if let followUp, let researched = try await self.research(question: question, answer: "", history: history, turnPrompt: fullPrompt,
                                                                           system: system, model: model, thread: id, reply: replyID, followUp: followUp) {
                     answer = researched
                 } else {
@@ -295,7 +313,7 @@ public final class ChatStore: ObservableObject {
                             ChatStore.shared.setText(id, replyID, hideRefusals && Research.declined(visible) ? Self.checkingOnline : visible)
                         }
                     }
-                    if let researched = try await self.research(question: question, answer: answer, history: history, turnPrompt: turnPrompt,
+                    if let researched = try await self.research(question: question, answer: answer, history: history, turnPrompt: fullPrompt,
                                                                 system: system, model: model, thread: id, reply: replyID,
                                                                 autoSearch: person == nil && !Self.asksAboutLocalMaterial(question)) {
                         answer = researched
@@ -415,7 +433,10 @@ public final class ChatStore: ObservableObject {
         prefetchTask?.cancel()
         prefetchKey = key
         let system = Self.systemPrompt(tools: InferoidExtensions.chatTools, project: project, person: person)
+        // Records as their own message: the empty user message after them makes llama.cpp keep a checkpoint right there,
+        // so the real question (the next user message) reuses everything read so far.
         let turns = Self.turns(t.messages) + [ChatTurn(role: "user", text: evidence)]
+            + (Self.evidenceAsOwnMessage(model) ? [ChatTurn(role: "user", text: "")] : [])
         prefetchTask = Task { @MainActor in
             do { try await ModelManager.shared.ensure(model) } catch { return }
             guard !Task.isCancelled else { return }
@@ -543,7 +564,9 @@ public final class ChatStore: ObservableObject {
         var out: [ChatTurn] = []
         for m in history {
             switch m.role {
-            case "user": out.append(ChatTurn(role: "user", text: m.prompt ?? m.text))
+            case "user":
+                if let evidence = m.evidence, !evidence.isEmpty { out.append(ChatTurn(role: "user", text: evidence)) }
+                out.append(ChatTurn(role: "user", text: m.prompt ?? m.text))
             case "tool": out.append(ChatTurn(role: "user", text: "Action result: " + m.text))
             default:
                 let text = m.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -560,7 +583,8 @@ public final class ChatStore: ObservableObject {
 
     /// The records for one new turn: meetings and Brain facts the thread has not been given yet (a follow-up like "why?"
     /// adds nothing and reads only its own words).
-    static func evidence(for question: String, history: [ChatMessage], meetings: [Meeting], projects: [Project] = [], project: Project? = nil) -> (hits: [Hit], sourceHits: [SourceHit], text: String, hashes: [String: String]) {
+    static func evidence(for question: String, history: [ChatMessage], meetings: [Meeting], projects: [Project] = [], project: Project? = nil,
+                         budget: Int = evidenceBudget) -> (hits: [Hit], sourceHits: [SourceHit], text: String, hashes: [String: String]) {
         let aboutMe = asksAboutUser(question) ? personalDigest(meetings: meetings) : ""
         guard needsRecords(question) else { return ([], [], aboutMe, [:]) }
         // Files in app-registered document folders (for example a Library) are searched in every chat.
@@ -613,9 +637,15 @@ public final class ChatStore: ObservableObject {
         var wholeDocuments: Set<String> = asksAboutLocalMaterial(question)
             ? Set(sourceHits.map(\.sourceID).filter { id in folderDocuments.contains { $0.sourceID == id } }) : []
         wholeDocuments.formUnion(named.map(\.meeting.sourceID))
-        return (hits, sourceHits, aboutMe + peopleNote + evidenceText(question: question, sourceHits: sourceHits, sources: documents, wholeDocuments: wholeDocuments,
+        return (hits, sourceHits, aboutMe + peopleNote + evidenceText(question: question, sourceHits: sourceHits, sources: documents, wholeDocuments: wholeDocuments, budget: budget,
                                                          brainFacts: brainFacts.filter { !given.contains(factLine($0)) },
                                                          personDetails: personDetails), hashes)
+    }
+
+    /// Qwen4 and other hybrid linear-attention models on llama.cpp can only reuse what they read at a message boundary.
+    /// On 24 GB Macs, where prompt reading is slow, the records go as their own message before the question.
+    nonisolated static func evidenceAsOwnMessage(_ model: String, is24GB: Bool = MacTier.is24GB) -> Bool {
+        model.hasPrefix("llama:") && is24GB
     }
 
     /// Meetings whose saved attendees the question names, newest first. A typo of one letter still matches
@@ -771,14 +801,14 @@ public final class ChatStore: ObservableObject {
     }
 
     static func evidenceText(question: String, hits: [Hit] = [], sourceHits: [SourceHit] = [], sources: [any BrainSource] = [],
-                             wholeDocuments: Set<String> = [],
+                             wholeDocuments: Set<String> = [], budget: Int = evidenceBudget,
                              brainFacts: [BrainFactHit] = [], personDetails: [BrainPersonSearchHit] = []) -> String {
         var s = ""
         if !sourceHits.isEmpty {
-            s += "Local source excerpts that may help:\n" + Brain.context(for: question, sourceHits: sourceHits, sources: sources, budget: evidenceBudget,
+            s += "Local source excerpts that may help:\n" + Brain.context(for: question, sourceHits: sourceHits, sources: sources, budget: budget,
                                                                           wholeDocuments: wholeDocuments) + "\n"
         } else if !hits.isEmpty {
-            s += "Meeting excerpts that may help:\n" + Brain.context(for: question, hits: hits, budget: evidenceBudget) + "\n"
+            s += "Meeting excerpts that may help:\n" + Brain.context(for: question, hits: hits, budget: budget) + "\n"
         }
         if !brainFacts.isEmpty {
             s += "Brain facts (durable extracted facts, newest first; cite meeting date and line when using one):\n"
@@ -1193,4 +1223,11 @@ struct ActionCard: View {
         .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor.opacity(0.4)))
     }
+}
+
+/// The Mac's memory tier, for settings that differ by tier.
+enum MacTier {
+    /// 24 GB Macs (macOS reports 24 GiB).
+    static var is24GB: Bool { is24GB(bytes: ProcessInfo.processInfo.physicalMemory) }
+    static func is24GB(bytes: UInt64) -> Bool { let gib = Double(bytes) / 1_073_741_824; return gib > 20 && gib <= 28 }
 }

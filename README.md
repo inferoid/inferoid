@@ -58,10 +58,11 @@ Pick it in `inferoid setup`, or run `inferoid add notes`. (`inferoid jobs` lists
 
 Remove it with `inferoid remove notes`, or everything inferoid installed with `inferoid uninstall` (saved meetings stay).
 
-The notes model is our own fine-tune, sized to your Mac:
+The model is sized to your Mac:
 
-| Memory | Notes model | Download |
+| Memory | Model | Download |
 |---|---|---|
+| 24 GB and up | **Qwen4 35B-A3B** (2-bit, Alibaba, Apache-2.0): one model for notes and chat. On a 24 GB M4, chat's first word in 0.6-7.4 s on 20 questions over meeting records; notes ready 23-52 s after a 6-41 minute meeting. Prefer a US-made model? `inferoid add notes --runtime inkling` installs **Inkling 2 Mini** (Thinking Machines, Apache-2.0) instead. [Compare the two](docs/models.md) | 26.6 GB (Inkling: 13 GB) |
 | 16 GB and up | [inferoid-notes-e4b](https://huggingface.co/Inferoid/inferoid-notes-e4b): our best; on 23 held-out synthetic business calls (written transcripts with speech-recognition-style errors) it made 3.0 mistakes per call, the frontier cloud model we compared with made 3.2 | 3.9 GB |
 | 8 GB | [inferoid-notes-e2b](https://huggingface.co/Inferoid/inferoid-notes-e2b): about twice as fast, about twice the mistakes | 2.5 GB |
 

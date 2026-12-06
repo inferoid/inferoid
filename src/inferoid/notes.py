@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 APP_ZIP = "Inferoid.zip"
-APP_VERSION = "0.8.0"  # must match apps/notes/Info.plist; tests/test_notes.py checks it
+APP_VERSION = "0.9.0"  # must match apps/notes/Info.plist; tests/test_notes.py checks it
 # Default downloads: the app from this repo's GitHub release, the model from Hugging Face (pinned revision).
 APP_BASE = f"https://github.com/inferoid/inferoid/releases/download/notes-v{APP_VERSION}"
 HF_REPOS = {  # model -> (Hugging Face repo, pinned revision)
@@ -31,15 +31,28 @@ HF_REPOS = {  # model -> (Hugging Face repo, pinned revision)
 APP_NAME = "Inferoid.app"
 OLD_APP_NAMES = ["Inferoid Notes.app"]  # before 0.6.0
 PORT = 8090
-LLAMA_RELEASE_TAG = "b12600"
+LLAMA_RELEASE_TAG = "b13023"  # first release with Qwen4 (hybrid linear attention + per-layer table)
 LLAMA_ARCHIVE = f"llama-{LLAMA_RELEASE_TAG}-bin-macos-arm64.tar.gz"
 LLAMA_RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}"
-LLAMA_ARCHIVE_SHA256 = "9ced6f8cbce915968a865ded7718c2c4d14a69876bf9abf544533aec9b76e975"
+LLAMA_ARCHIVE_SHA256 = "aa01858e84cb7fd320f0f99283acdccc39e715d3b49c3fc3c93649bfb1ed76a4"
 LLAMA_REPO = "unsloth/gemma-4-E4B-it-GGUF"
 LLAMA_REVISION = "bfc15c382204943c3a8fff0c750b94ae2364d7a3"
 LLAMA_BASE = "gemma-4-E4B-it-Q4_K_M.gguf"
 LLAMA_BASE_URL = f"https://huggingface.co/{LLAMA_REPO}/resolve/{LLAMA_REVISION}"
 LLAMA_BASE_SHA256 = "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87"
+# Qwen4 35B-A3B for 24 GB Macs (`--runtime qwen4`, opt-in while it is tested): Unsloth's 2-bit IQ2_M GGUF, pinned.
+# Measured on a 24 GB M4: fits idle and during a call, 31 tok/s; a chat question after records already in the prompt
+# cache starts in about 0.3 s. Its 11.5 GB per-layer table stays in CPU memory (-ot), and context checkpoints let
+# llama-server reuse the records of a hybrid linear-attention model instead of reading them again.
+QWEN4_REPO, QWEN4_REVISION = "unsloth/Qwen4-35B-A3B-GGUF", "85a51187d937d87d799be9a10fa30732ee31432c"
+QWEN4_URL = f"https://huggingface.co/{QWEN4_REPO}/resolve/{QWEN4_REVISION}/UD-IQ2_M"
+QWEN4_FILES = [  # (file, sha256); llama-server finds part 2 next to part 1
+    ("Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf", "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"),
+    ("Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf", "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+]
+QWEN4_GB = 26.6
+QWEN4_SERVER_ARGS = ["-ot", "per_layer_token_embd=CPU", "-ngl", "999", "-fa", "on", "--jinja",
+                     "--ctx-checkpoints", "32", "--checkpoint-min-step", "256"]
 # (model, minimum RAM GB, download GB, what to expect). Measured on 23 held-out calls, judged by two independent models.
 MODELS = [
     ("inferoid-notes-e4b", 16, 3.9, "our best notes model: about as few mistakes as a frontier cloud model, ~40 s per call on a 24 GB M4"),
@@ -59,8 +72,17 @@ def pick(memory: dict[str, float]) -> tuple[str, int, float, str] | None:
     return next((m for m in MODELS if ram >= m[1] - 0.5), None)
 
 
+COMPARE_URL = "https://github.com/inferoid/inferoid/blob/main/docs/models.md"
+
+
+def free_disk_gb(path: Path) -> float:
+    path.mkdir(parents=True, exist_ok=True)
+    return shutil.disk_usage(path).free / 1e9
+
+
 def inkling_tier(memory: dict[str, float]) -> bool:
-    """24 GB+ Macs run one model for everything: Inkling 2 Mini on g13 (INFEROID_NOTES_GEMMA=1 keeps Gemma)."""
+    """24 GB+ Macs run one model for notes and chat: Qwen4 by default, Inkling 2 Mini with --runtime inkling
+    (INFEROID_NOTES_GEMMA=1 keeps Gemma)."""
     return memory.get("ram_gb", 0.0) >= INKLING_MIN_RAM - 0.5 and not os.environ.get("INFEROID_NOTES_GEMMA")
 
 
@@ -69,7 +91,8 @@ def fit_line(memory: dict[str, float]) -> str:
     if platform.system() != "Darwin" and not os.environ.get("INFEROID_NOTES_ANY_OS"):
         return "Mac only for now"
     if inkling_tier(memory):
-        return "inkling-2-mini (13.0 GB download): one model for notes and chat"
+        return (f"qwen4-35b-a3b ({QWEN4_GB:.1f} GB download): one model for notes and chat "
+                "(or Inkling 2 Mini: inferoid add notes --runtime inkling)")
     m = pick(memory)
     if not m:
         return f"needs {MIN_RAM} GB of memory"
@@ -203,9 +226,22 @@ def install(memory: dict[str, float], out: Callable[[str], None] = print, cfg: d
             apps_dir: Path | None = None, python: str | None = None, runtime: str = "mlx") -> int:
     """Download and install the app and the notes model. Returns 0 on success."""
     run = run or (lambda cmd: subprocess.call(cmd))
-    if runtime not in {"mlx", "llama"}:
-        out("Runtime must be mlx or llama.")
+    if runtime not in {"mlx", "llama", "qwen4", "inkling"}:
+        out("Runtime must be mlx, llama, qwen4 or inkling.")
         return 2
+    if runtime == "inkling":   # Inkling 2 Mini on g13, the 24 GB+ alternative to Qwen4
+        if not inkling_tier(memory):
+            out("Inkling 2 Mini needs a Mac with at least 24 GB of memory.")
+            return 1
+        runtime = "mlx"
+    elif runtime == "mlx" and inkling_tier(memory):   # 24 GB+ default: Qwen4
+        runtime = "qwen4"
+    qwen4 = runtime == "qwen4"
+    if qwen4:
+        runtime = "llama"
+        if memory.get("ram_gb", 0.0) < 23.5:
+            out("Qwen4 needs a Mac with at least 24 GB of memory.")
+            return 1
     if platform.system() != "Darwin" and not os.environ.get("INFEROID_NOTES_ANY_OS"):
         out("The Inferoid app is a Mac app (Apple silicon). Windows and Linux are not supported yet.")
         return 1
@@ -223,6 +259,8 @@ def install(memory: dict[str, float], out: Callable[[str], None] = print, cfg: d
                             "mistakes than our Gemma notes model (60 vs 67), and chat starts answering in about half a second")
     if runtime == "llama":
         model, size, why = "gemma-4-E4B-it-Q4_K_M", 5.0, "one Gemma 4 E4B GGUF base model with per-skill LoRA adapters"
+    if qwen4:
+        model, size, why = "qwen4-35b-a3b-iq2m", QWEN4_GB, "Qwen4 35B-A3B (2-bit) for notes and chat"
     src = source(cfg)
     root = home()
     downloads = root / "downloads"
@@ -259,13 +297,26 @@ def install(memory: dict[str, float], out: Callable[[str], None] = print, cfg: d
         if not brain.install_model(out, fetcher, run):
             return 1
     elif runtime == "llama":
-        out("  Installing llama-server and the Gemma 4 E4B base…")
+        out(f"  Installing llama-server and the {'Qwen4 35B-A3B' if qwen4 else 'Gemma 4 E4B'} base…")
+        if qwen4:
+            have = [(root / model / name).stat().st_size if (root / model / name).exists() else 0 for name, _ in QWEN4_FILES]
+            need_gb = QWEN4_GB - sum(have) / 1e9 + 1.0
+            free_gb = free_disk_gb(root)
+            if free_gb < need_gb:
+                out(f"Not enough disk space: Qwen4 needs {need_gb:.0f} GB free, this Mac has {free_gb:.0f} GB. Free some space "
+                    "and run: inferoid add notes (the download resumes where it stopped)")
+                return 1
         try:
             archive = _checked_fetch(LLAMA_RELEASE, LLAMA_ARCHIVE, downloads, LLAMA_ARCHIVE_SHA256, fetcher)
             server = _llama_server(archive, root)
-            base = _checked_fetch(LLAMA_BASE_URL, LLAMA_BASE, root / "llama", LLAMA_BASE_SHA256, fetcher)
+            if qwen4:
+                parts = [_checked_fetch(QWEN4_URL, name, root / model, sha, fetcher) for name, sha in QWEN4_FILES]
+                base = parts[0]
+            else:
+                base = _checked_fetch(LLAMA_BASE_URL, LLAMA_BASE, root / "llama", LLAMA_BASE_SHA256, fetcher)
         except (OSError, ValueError) as exc:
-            out(f"Download failed ({exc}). Check your connection and run: inferoid add notes --runtime llama")
+            out(f"Download failed ({exc}). Check your connection and run: inferoid add notes --runtime "
+                f"{'qwen4' if qwen4 else 'llama'}")
             return 1
     elif not py.exists():
         uv = None if python else shutil.which("uv")
@@ -315,6 +366,11 @@ def install(memory: dict[str, float], out: Callable[[str], None] = print, cfg: d
     elif runtime == "llama":
         installed_config = {"runtime": "llama", "server": str(server), "base": str(base), "port": PORT,
                             "adapters": [], "model": model, "app": str(apps / APP_NAME)}
+        if qwen4:
+            installed_config |= {"server_args": QWEN4_SERVER_ARGS, "reasoning_effort": "off", "display": "Qwen4 35B-A3B"}
+            from . import brain
+            if brain.config_path().exists():   # an Inkling brain.json would keep chat on Inkling
+                brain.config_path().replace(brain.config_path().with_name("brain.json.inkling"))
     else:
         installed_config = {"model": model, "model_dir": str(model_dir), "python": str(py), "port": PORT,
                             "app": str(apps / APP_NAME)}
@@ -324,6 +380,9 @@ def install(memory: dict[str, float], out: Callable[[str], None] = print, cfg: d
     out("  The notes model starts by itself when a meeting starts and stops after 10 idle minutes.")
     out("  Ask tab: search all your meetings or ask a question; answers cite the meeting.")
     out("  Your notes are plain files in ~/Documents/Inferoid Notes. Nothing leaves this Mac.")
+    if qwen4:
+        out("  Model: Qwen4 35B-A3B (Alibaba, Apache-2.0). Prefer a US-made model? Inkling 2 Mini (Thinking Machines):")
+        out(f"  inferoid add notes --runtime inkling. Compare the two: {COMPARE_URL}")
     return 0
 
 

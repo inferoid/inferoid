@@ -12,6 +12,10 @@ import Foundation
 ///       builds a fact graph from every meeting folder in DIR into a separate database (graph tests).
 ///   InferoidNotes --brain-ask questions.jsonl --root DIR --db brain.sqlite [--model M] [--out answers.jsonl]
 ///       answers each {"id","question"} line the way Brain chat does: meeting excerpts + graph facts, short reply.
+///   InferoidNotes --chat questions.jsonl [--root DIR] [--model M] [--typing S] [--out answers.jsonl]
+///       sends each {"id","question","new_thread"} line through the chat screen's own code (one thread, follow-ups see
+///       earlier turns) and times the first visible word. --typing S reads the records ahead for S seconds first, as
+///       the app does while the user types.
 public enum Headless {
     static func value(_ args: [String], _ flag: String) -> String? {
         guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
@@ -72,6 +76,49 @@ public enum Headless {
                 print(id, String(format: "%.1f s", Date().timeIntervalSince(t0)))
             }
             if let dest = value(args, "--out") { try out.write(toFile: dest, atomically: true, encoding: .utf8) } else { print(out) }
+            await MainActor.run { ModelManager.shared.stop() }
+            return
+        }
+        if let path = value(args, "--chat") {
+            let model = value(args, "--model") ?? defaultModel
+            let meetings = Brain.load(root: value(args, "--root").map { URL(fileURLWithPath: $0) } ?? Store.root)
+            let typing = Double(value(args, "--typing") ?? "0") ?? 0
+            let loadStart = Date()
+            try await ModelManager.shared.ensure(model)
+            print(String(format: "model ready in %.1f s; %d records", Date().timeIntervalSince(loadStart), meetings.count))
+            let store = await MainActor.run { ChatStore.shared }
+            var thread = await MainActor.run { store.newThread(id: UUID()) }
+            var out = ""
+            for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
+                guard let q = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      let id = q["id"] as? String, let question = q["question"] as? String else { continue }
+                if q["new_thread"] as? Bool == true { thread = await MainActor.run { store.newThread(id: UUID()) } }
+                if typing > 0 {
+                    await MainActor.run { store.prefetch(question, in: thread, model: model, meetings: meetings) }
+                    try await Task.sleep(nanoseconds: UInt64(typing * 1e9))
+                }
+                let t0 = Date()
+                await MainActor.run { store.send(question, in: thread, model: model, meetings: meetings) }
+                var first: Double?
+                var answer = ""
+                while true {
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                    let (busy, text) = await MainActor.run {
+                        (store.busyThread != nil, store.thread(thread)?.messages.last(where: { $0.role == "assistant" })?.text ?? "")
+                    }
+                    let visible = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if first == nil, !visible.isEmpty, visible != "Loading the model…" { first = Date().timeIntervalSince(t0) }
+                    answer = text
+                    if !busy { break }
+                }
+                let error = await MainActor.run { store.error }
+                var row: [String: Any] = ["id": id, "question": question, "answer": answer, "first_word_s": first ?? -1,
+                                          "total_s": Date().timeIntervalSince(t0), "typing_s": typing]
+                if let error { row["error"] = error }
+                out += String(data: try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]), encoding: .utf8)! + "\n"
+                print(id, String(format: "first word %.2f s, total %.1f s", first ?? -1, Date().timeIntervalSince(t0)), error ?? "")
+            }
+            if let dest = value(args, "--out") { try out.write(toFile: dest, atomically: true, encoding: .utf8) }
             await MainActor.run { ModelManager.shared.stop() }
             return
         }

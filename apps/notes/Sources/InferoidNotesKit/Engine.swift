@@ -196,7 +196,7 @@ enum Summarizer {
     static func displayName(_ model: String) -> String {
         if model.hasPrefix("inkling:") { return "Inkling 2 Mini" }
         if let c = NotesConfig.load(), model == c.appModel {
-            let label = c.isLlama ? "Gemma 4 E4B" : c.model.replacingOccurrences(of: "inferoid-notes-", with: "").uppercased()
+            let label = c.isLlama ? (c.display ?? "Gemma 4 E4B") : c.model.replacingOccurrences(of: "inferoid-notes-", with: "").uppercased()
             return "Inferoid notes model (\(label))"
         }
         return model.hasPrefix("mlx:") ? "MLX " + (model.split(separator: "/").last.map(String.init) ?? model) : model
@@ -223,6 +223,9 @@ enum Summarizer {
                                     "temperature": 0.2, "max_tokens": maxTokens,
                                     "chat_template_kwargs": ["enable_thinking": false],
                                     "messages": messages(system: system, turns: turns)]
+        if let effort = config.reasoning_effort {
+            body["chat_template_kwargs"] = ["enable_thinking": false, "reasoning_effort": effort]
+        }
         // Always send every adapter's scale so a request never inherits another skill's adapter: the chosen one at its
         // scale, all others at 0 (plain base when the skill has no adapter).
         if !config.adapters.isEmpty {
@@ -451,6 +454,10 @@ enum Summarizer {
             body = ["model": String(model.dropFirst(4)), "stream": true, "temperature": 0.2,
                     "max_tokens": maxTokens, "stream_options": ["include_usage": true], "prompt": prompt]
             request = URLRequest(url: mlx.appendingPathComponent("v1/completions"))
+        } else if isLlama, let config = NotesConfig.load(), config.prompt_format == "inkling" {
+            body = inklingRequestBody(system: sys, turns: turns, model: "inkling:" + String(model.dropFirst("llama:".count)),
+                                      maxTokens: maxTokens, open: open)
+            request = URLRequest(url: endpoint(for: config).appendingPathComponent("v1/completions"))
         } else if isLlama, let config = NotesConfig.load() {
             body = llamaRequestBody(system: sys, turns: turns, model: model, maxTokens: maxTokens, skill: skill, config: config)
             request = URLRequest(url: endpoint(for: config).appendingPathComponent("v1/chat/completions"))

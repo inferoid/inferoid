@@ -59,13 +59,27 @@ struct NotesConfig: Decodable {
     var server: String?
     var base: String?
     var adapters: [NotesAdapter]
+    /// Extra llama-server flags a model needs (Qwen4 on 24 GB: its per-layer table in CPU memory, context checkpoints).
+    var server_args: [String]
+    /// Sent as chat_template_kwargs.reasoning_effort: Qwen4's template ignores enable_thinking and needs "off".
+    var reasoning_effort: String?
+    /// The model's name in the app; nil keeps the Gemma label.
+    var display: String?
+    /// "inkling": the app writes Inkling 2 Mini's prompt itself (answer channel open, no hidden thinking) and sends it
+    /// to llama-server's /v1/completions; nil uses /v1/chat/completions with the model's own chat template.
+    var prompt_format: String?
 
-    private enum CodingKeys: String, CodingKey { case model, model_dir, python, port, runtime, server, base, adapters }
+    private enum CodingKeys: String, CodingKey {
+        case model, model_dir, python, port, runtime, server, base, adapters, server_args, reasoning_effort, display, prompt_format
+    }
 
     init(model: String = "", model_dir: String = "", python: String = "", port: Int? = nil,
-         runtime: String? = nil, server: String? = nil, base: String? = nil, adapters: [NotesAdapter] = []) {
+         runtime: String? = nil, server: String? = nil, base: String? = nil, adapters: [NotesAdapter] = [],
+         server_args: [String] = [], reasoning_effort: String? = nil, display: String? = nil, prompt_format: String? = nil) {
         self.model = model; self.model_dir = model_dir; self.python = python; self.port = port
         self.runtime = runtime; self.server = server; self.base = base; self.adapters = adapters
+        self.server_args = server_args; self.reasoning_effort = reasoning_effort; self.display = display
+        self.prompt_format = prompt_format
     }
 
     init(from decoder: Decoder) throws {
@@ -78,6 +92,10 @@ struct NotesConfig: Decodable {
         server = try values.decodeIfPresent(String.self, forKey: .server)
         base = try values.decodeIfPresent(String.self, forKey: .base)
         adapters = try values.decodeIfPresent([NotesAdapter].self, forKey: .adapters) ?? []
+        server_args = try values.decodeIfPresent([String].self, forKey: .server_args) ?? []
+        reasoning_effort = try values.decodeIfPresent(String.self, forKey: .reasoning_effort)
+        display = try values.decodeIfPresent(String.self, forKey: .display)
+        prompt_format = try values.decodeIfPresent(String.self, forKey: .prompt_format)
     }
 
     static var home: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("inferoid-notes") }
@@ -105,7 +123,7 @@ struct NotesConfig: Decodable {
         var args = ["-m", c.base ?? "", "--host", "127.0.0.1", "--port", String(c.port ?? 8090), "-c", "32768", "-np", "1", "--cache-ram", "2048"]
         for adapter in c.adapters { args += ["--lora", adapter.file] }
         args.append("--lora-init-without-apply")
-        return args
+        return args + c.server_args
     }
 }
 

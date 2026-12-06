@@ -420,7 +420,7 @@ public enum Brain {
                 if !lines.isEmpty { block += lines.map { chatSpeakerText(String($0)) }.joined(separator: "\n") + "\n" }
             }
             if block == heading { block += source.textChunks.first ?? "" }
-            if out.count + block.count > budget { break }
+            if out.count + block.count > budget { appendCut(block, to: &out, budget: budget); break }
             out += block + "\n"
         }
         return out
@@ -453,6 +453,15 @@ public enum Brain {
     """
 
     /// The prompt context: notes of the best meetings plus the transcript lines that mention the question's words.
+    /// The record that does not fit goes in cut at a line, not dropped: one long transcript with many matching lines is
+    /// larger than a small budget (24 GB Macs) and used to leave the excerpts empty. A cut that would keep less than the
+    /// record's heading line adds nothing.
+    static func appendCut(_ block: String, to out: inout String, budget: Int) {
+        let cut = block.prefix(max(0, budget - out.count))
+        guard let end = cut.lastIndex(of: "\n"), let firstLine = cut.firstIndex(of: "\n"), end > firstLine else { return }
+        out += String(cut[..<end]) + "\n\n"
+    }
+
     static func context(for question: String, hits: [Hit], budget: Int = 24_000) -> String {
         let q = terms(question)
         var out = ""
@@ -464,7 +473,7 @@ public enum Brain {
                 return q.contains { lower.contains($0) }
             }.prefix(12)
             if !lines.isEmpty { block += "Transcript lines:\n" + lines.map { chatSpeakerText(String($0)) }.joined(separator: "\n") + "\n" }
-            if out.count + block.count > budget { break }
+            if out.count + block.count > budget { appendCut(block, to: &out, budget: budget); break }
             out += block + "\n"
         }
         return out

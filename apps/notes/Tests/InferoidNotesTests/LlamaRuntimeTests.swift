@@ -55,4 +55,34 @@ final class LlamaRuntimeTests: XCTestCase {
         XCTAssertEqual(notesID, 1)
         XCTAssertEqual(notesScale, 0.9)  // notes on
     }
+
+    func testQwen4ConfigAddsItsServerFlagsAndReasoningOff() throws {
+        let c = try config([
+            "runtime": "llama", "server": "/tmp/llama-server", "base": "/tmp/q4.gguf", "port": 8090, "adapters": [],
+            "server_args": ["-ot", "per_layer_token_embd=CPU", "--ctx-checkpoints", "32"], "reasoning_effort": "off",
+            "display": "Qwen4 35B-A3B",
+        ])
+        XCTAssertEqual(Array(NotesConfig.serverArguments(c).suffix(4)), ["-ot", "per_layer_token_embd=CPU", "--ctx-checkpoints", "32"])
+        let body = Summarizer.llamaRequestBody(system: "s", user: "u", model: c.appModel, maxTokens: 10, skill: .notes, config: c)
+        let kwargs = body["chat_template_kwargs"] as? [String: Any]
+        XCTAssertEqual(kwargs?["reasoning_effort"] as? String, "off")
+        XCTAssertEqual(kwargs?["enable_thinking"] as? Bool, false)
+    }
+
+    func testOldLlamaConfigHasNoExtraFlags() throws {
+        let c = try config(["runtime": "llama", "server": "/s", "base": "/b.gguf"])
+        XCTAssertEqual(c.server_args, [])
+        XCTAssertNil(c.reasoning_effort)
+        XCTAssertEqual(NotesConfig.serverArguments(c).last, "--lora-init-without-apply")
+    }
+
+    func testInklingOnLlamaUsesTheHandWrittenPromptFormat() throws {
+        let c = try config(["runtime": "llama", "server": "/s", "base": "/m/Inkling.gguf", "prompt_format": "inkling",
+                            "display": "Inkling 2 Mini"])
+        XCTAssertEqual(c.prompt_format, "inkling")
+        let body = Summarizer.inklingRequestBody(system: "s", turns: [ChatTurn(role: "user", text: "hi")],
+                                                 model: "inkling:" + c.appModel.dropFirst("llama:".count), maxTokens: 5, open: false)
+        XCTAssertTrue((body["prompt"] as? String)?.hasSuffix(InklingPrompt.answerOpen) == true)
+        XCTAssertEqual(body["model"] as? String, "/m/Inkling.gguf")
+    }
 }
