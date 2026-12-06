@@ -1,7 +1,7 @@
 """Meeting notes + private brain: installs the Inferoid Mac app and the notes model that fits this Mac.
 
 The app records the call, transcribes it on the Mac, writes the notes with our fine-tuned model, and answers questions
-across all saved meetings (its Ask tab). Nothing leaves the Mac.
+across all saved meetings (its Ask tab), with the model running on the Mac.
 """
 from __future__ import annotations
 
@@ -379,7 +379,7 @@ def install(memory: dict[str, float], out: Callable[[str], None] = print, cfg: d
     out("  Open it, click Start meeting, and allow Microphone and System Audio Recording when macOS asks.")
     out("  The notes model starts by itself when a meeting starts and stops after 10 idle minutes.")
     out("  Ask tab: search all your meetings or ask a question; answers cite the meeting.")
-    out("  Your notes are plain files in ~/Documents/Inferoid Notes. Nothing leaves this Mac.")
+    out("  Your meetings, notes and chats are kept in an encrypted vault on this Mac.")
     if qwen4:
         out("  Model: Qwen4 35B-A3B (Alibaba, Apache-2.0). Prefer a US-made model? Inkling 2 Mini (Thinking Machines):")
         out(f"  inferoid add notes --runtime inkling. Compare the two: {COMPARE_URL}")
@@ -388,7 +388,7 @@ def install(memory: dict[str, float], out: Callable[[str], None] = print, cfg: d
 
 def uninstall(out: Callable[[str], None] = print, run: Callable[[list[str]], int] | None = None,
               apps_dirs: list[Path] | None = None, kill: Callable[[int, int], None] = os.kill) -> int:
-    """Remove the app, the notes model, its Python env and settings. Saved meetings in ~/Documents stay."""
+    """Remove the app, the notes model, its Python env and settings. Saved meetings (the vault) stay."""
     import signal
 
     def quiet(cmd: list[str]) -> int:
@@ -414,5 +414,6 @@ def uninstall(out: Callable[[str], None] = print, run: Callable[[list[str]], int
     for service in ("Microphone", "AudioCapture", "ScreenCapture"):
         run(["tccutil", "reset", service, "ai.inferoid.notes"])
     out("  Reset its Microphone and System Audio permissions.")
-    out("  Your saved meetings are still in ~/Documents/Inferoid Notes (delete that folder to remove them).")
+    out("  Your saved meetings stay in the encrypted vault (~/Library/Application Support/Inferoid Notes Vault.sparsebundle);"
+        " reinstall to open them, or delete it to remove them.")
     return 0

@@ -172,7 +172,7 @@ def test_setup_notes_only_skips_the_coding_steps(tmp_path, monkeypatch):
                    notes_installer=lambda mem, out: called.append(mem["ram_gb"]) or 0)
     text = "\n".join(lines)
     assert rc == 0 and called == [8.0]
-    assert "Which coding agent" not in text and "add a coding model" in text
+    assert "Which coding agent" not in text and "You're all set" in text
     assert "under 24 GB" in text  # the coding option says what this 8 GB machine can do
 
 
@@ -248,11 +248,11 @@ def test_remove_and_uninstall(tmp_path, monkeypatch):
     assert "uv tool uninstall inferoid" in "\n".join(lines)
 
 
-def test_setup_offers_coding_after_notes(tmp_path, monkeypatch):
+def test_setup_ends_after_notes_without_a_coding_question(tmp_path, monkeypatch):
     _setup_env(tmp_path, monkeypatch, ram=24.0)
     monkeypatch.setenv("INFEROID_NOTES_ANY_OS", "1")
     called, lines = [], []
-    rc = setup.run(tmp_path, answers={"workload": "1", "add_coding": "n"}, out=lines.append,
+    rc = setup.run(tmp_path, answers={"workload": "1"}, out=lines.append,
                    notes_installer=lambda mem, out: called.append(1) or 0)
     text = "\n".join(lines)
     assert rc == 0 and called == [1] and "You're all set" in text and "Which coding agent" not in text

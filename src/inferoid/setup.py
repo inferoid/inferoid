@@ -369,11 +369,8 @@ def run(project: Path, answers: dict[str, str] | None = None, out: Callable[[str
             return 0
         if notes_rc != 0:
             return notes_rc
-        if "coding" in fitting_uses(mem) and p.ask("add_coding", "\nA local coding model also fits on this Mac. Set it up now? (y/n)", "n").lower().startswith("y"):
-            agent_uses = ["coding"]
-        else:
-            out("\nYou're all set. Run inferoid setup again any time to add a coding model.")
-            return 0
+        out("\nYou're all set. Open Inferoid from Applications.")
+        return 0
     model, gb, ctx, fallback = pick_for_workload(p, out, mem, (model, gb), codex_installer, key_checker, work_key=agent_uses[0])
     cloud_fallback = bool(fallback and fallback.get("kind") in ("codex", "openrouter"))
     if ctx > cap:
