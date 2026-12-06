@@ -35,7 +35,9 @@ enum ResearchKeychain {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                     kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data,
+        // Never show macOS's Keychain password window for an optional key: a build that can't read it just goes without.
+        let status = Vault.withKeychainWindow(allowed: false) { SecItemCopyMatching(query as CFDictionary, &item) }
+        guard status == errSecSuccess, let data = item as? Data,
               let key = String(data: data, encoding: .utf8), !key.isEmpty else { return nil }
         return key
     }

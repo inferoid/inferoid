@@ -232,14 +232,17 @@ def fitting_uses(mem: dict[str, float]) -> list[str]:
 
 
 def ask_uses(p: Prompter, out: Callable[[str], None], mem: dict[str, float]) -> list[str]:
-    """What private AI is for on this machine. One or more, e.g. "1,2"; Enter takes everything that fits."""
+    """What private AI is for on this machine. One or more, e.g. "1,2"; Enter takes meeting notes where they fit, else coding."""
     fit = fitting_uses(mem) or ["coding"]
+    # Notes alone by default: coding also needs Ollama and Claude Code, so it is picked on purpose, never by Enter.
+    if "notes" in fit:
+        fit = ["notes"]
     default = ",".join(str(USES.index(k) + 1) for k in fit)
     out("\nWhat do you want private AI for? You can pick more than one.")
     for i, key in enumerate(USES, 1):
         label = WORKLOADS[key]["label"] if key in WORKLOADS else JOBS[key].label
         out(f"  {i}. {label}\n       on this machine: {use_fit(key, mem)}")
-    hint = f"Press Enter for {default}" + (" (both fit on this Mac)" if len(fit) > 1 else "")
+    hint = f"Press Enter for {default}"
     raw = p.ask("workload", f"Numbers separated by commas. {hint}", default)
     picked = [USES[int(x) - 1] for x in raw.replace(" ", "").split(",") if x.isdigit() and 0 < int(x) <= len(USES)]
     picked = list(dict.fromkeys(picked)) or fit

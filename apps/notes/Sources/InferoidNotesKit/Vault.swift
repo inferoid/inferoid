@@ -1,12 +1,13 @@
 import AppKit
 import Foundation
+import LocalAuthentication
 import Security
 import SwiftUI
 
 /// Encrypted storage for everything private (meetings, transcripts, notes, chats, app state).
 ///
 /// The data lives in an AES-256 encrypted APFS disk image (a sparse bundle) next to the app's support folder. Its
-/// random passphrase is kept in the login Keychain for this Mac only. The app mounts the image at launch (hidden from
+/// random passphrase is kept in the Keychain for this Mac only (see `passphrase()`). The app mounts the image at launch (hidden from
 /// Finder and Spotlight) and detaches it on quit, so copies of the image, Time Machine backups and iCloud never hold
 /// readable notes. While mounted, programs running as the same user can read it, like any open file.
 ///
@@ -40,9 +41,13 @@ public enum Vault {
     static var keychainService: String { "ai.inferoid.vault.\(InferoidPaths.folderName)" }
 
     public enum VaultError: LocalizedError {
-        case keychain(OSStatus), tool(String), copyMismatch(String)
+        case keychain(OSStatus), tool(String), copyMismatch(String), needsPermission
         public var errorDescription: String? {
             switch self {
+            case .needsPermission:
+                return "Your notes are safe. This copy of Inferoid is signed differently from the one that saved them (for "
+                    + "example a test or self-built copy), so macOS asks you once before it hands over the key that unlocks "
+                    + "them. Click Continue, enter your Mac login password in the macOS window, and choose Always Allow."
             case .keychain(let s): return "The vault key could not be read from the Keychain (error \(s))."
             case .tool(let m): return "The encrypted vault could not be opened: \(m)"
             case .copyMismatch(let m): return "Moving your notes into the vault did not check out (\(m)). Nothing was deleted."
@@ -69,7 +74,7 @@ public enum Vault {
                 throw error
             }
         } else {
-            pass = try readPassphrase()
+            pass = try passphrase()
         }
         detachStale()
         try fm.createDirectory(at: mountTarget, withIntermediateDirectories: true)
@@ -105,10 +110,19 @@ public enum Vault {
         mountPoint = nil
     }
 
-    /// Opens at launch. On failure the app shows `VaultErrorView` (Retry / Quit) instead of its window and never
-    /// continues without encryption.
+    /// Set by Continue on the vault screen: the next read may show macOS's own Keychain window.
+    public static var allowKeychainWindow = false
+
+    /// Opens at launch. On failure the app shows `VaultErrorView` instead of its window and never continues without
+    /// encryption.
     @MainActor public static func openAtLaunch() {
-        do { try open(); VaultState.shared.error = nil } catch { VaultState.shared.error = error.localizedDescription }
+        do {
+            try open(); VaultState.shared.error = nil; VaultState.shared.needsPermission = false
+        } catch {
+            VaultState.shared.error = error.localizedDescription
+            if case VaultError.needsPermission = error { VaultState.shared.needsPermission = true }
+        }
+        allowKeychainWindow = false
     }
 
     /// Copies the pre-vault plaintext folders in and checks file counts and sizes. Originals are left in place.
@@ -197,27 +211,96 @@ public enum Vault {
         return Data(bytes).base64EncodedString()
     }
 
+    //
+    // Two stores. Release builds signed with Inferoid's provisioning profile use the data protection Keychain: access
+    // is by team and app ID, so updates and re-signing never trigger macOS's "enter the login keychain password" window.
+    // Other builds (self-built, CI test copies) have no access group and use the older login Keychain, whose items
+    // trust the exact app that created them. Reads there never show macOS's window on their own: the vault screen
+    // explains first, and only its Continue button allows it. The old item is never deleted: it is the fallback copy.
+
+    /// The data protection Keychain access group (team ID + bundle ID) granted by the provisioning profile.
+    static let accessGroup = "D44DQ48C95.ai.inferoid.notes"
+
+    enum KeyRead: Equatable { case found(Data), missing, unavailable }
+
+    static func query(protected: Bool) -> [String: Any] {
+        var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: keychainService,
+                                kSecAttrAccount as String: "vault"]
+        if protected {
+            q[kSecUseDataProtectionKeychain as String] = true
+            q[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return q
+    }
+
+    /// Reads the key without any macOS window unless `allowWindow` (login Keychain only).
+    static func read(protected: Bool, allowWindow: Bool = false) throws -> KeyRead {
+        var q = query(protected: protected)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        if protected {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            q[kSecUseAuthenticationContext as String] = context
+        }
+        var result: AnyObject?
+        let status = withKeychainWindow(allowed: protected || allowWindow) { SecItemCopyMatching(q as CFDictionary, &result) }
+        switch status {
+        case errSecSuccess:
+            guard let data = result as? Data, !data.isEmpty else { throw VaultError.keychain(errSecDecode) }
+            return .found(data)
+        case errSecItemNotFound: return .missing
+        case errSecMissingEntitlement where protected: return .unavailable
+        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled: throw VaultError.needsPermission
+        default: throw VaultError.keychain(status)
+        }
+    }
+
+    /// The vault's key: the data protection copy if there is one, else the login Keychain copy (copied into the data
+    /// protection Keychain when this build has access to it). Never creates a key for an existing vault.
+    static func passphrase() throws -> String {
+        if case .found(let data) = try read(protected: true) { return try text(data) }
+        guard case .found(let data) = try read(protected: false, allowWindow: allowKeychainWindow) else {
+            throw VaultError.keychain(errSecItemNotFound)
+        }
+        let pass = try text(data)
+        try? add(pass, protected: true)   // migration; the login Keychain copy stays as the fallback
+        return pass
+    }
+
+    /// Stores a new vault's key (only called when no vault image exists, so an old key there unlocks nothing): in the
+    /// data protection Keychain when this build may, else in the login Keychain.
     static func storePassphrase(_ pass: String) throws {
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                   kSecAttrService as String: keychainService, kSecAttrAccount as String: "vault"]
-        SecItemDelete(base as CFDictionary)
-        var item = base
+        SecItemDelete(query(protected: true) as CFDictionary)
+        do { try add(pass, protected: true) } catch VaultError.keychain(errSecMissingEntitlement) {
+            SecItemDelete(query(protected: false) as CFDictionary)
+            try add(pass, protected: false)
+        }
+    }
+
+    static func add(_ pass: String, protected: Bool) throws {
+        var item = query(protected: protected)
         item[kSecValueData as String] = Data(pass.utf8)
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         item[kSecAttrLabel as String] = "Inferoid vault key"
         let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else { throw VaultError.keychain(status) }
+        guard status == errSecSuccess || (protected && status == errSecDuplicateItem) else { throw VaultError.keychain(status) }
+        if protected, case .found(let data) = try read(protected: true), data != Data(pass.utf8) {
+            throw VaultError.keychain(errSecDecode)   // never trust a copy that does not read back identically
+        }
     }
 
-    static func readPassphrase() throws -> String {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: keychainService,
-                                    kSecAttrAccount as String: "vault", kSecReturnData as String: true,
-                                    kSecMatchLimit as String: kSecMatchLimitOne]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data, let pass = String(data: data, encoding: .utf8) else {
-            throw VaultError.keychain(status)
-        }
+    /// Runs a login Keychain call with macOS's password window allowed or not, then restores the previous setting.
+    static func withKeychainWindow(allowed: Bool, _ body: () -> OSStatus) -> OSStatus {
+        var previous: DarwinBoolean = true
+        guard SecKeychainGetUserInteractionAllowed(&previous) == errSecSuccess else { return body() }
+        SecKeychainSetUserInteractionAllowed(allowed)
+        defer { SecKeychainSetUserInteractionAllowed(previous.boolValue) }
+        return body()
+    }
+
+    static func text(_ data: Data) throws -> String {
+        guard let pass = String(data: data, encoding: .utf8), !pass.isEmpty else { throw VaultError.keychain(errSecDecode) }
         return pass
     }
 }
@@ -226,6 +309,8 @@ public enum Vault {
 @MainActor public final class VaultState: ObservableObject {
     public static let shared = VaultState()
     @Published public var error: String?
+    /// The key is there but macOS wants the user's OK first: the screen offers Continue instead of an error.
+    @Published public var needsPermission = false
 }
 
 /// Shown instead of the app when the encrypted vault cannot be opened.
@@ -234,12 +319,20 @@ public struct VaultErrorView: View {
     public init() {}
     public var body: some View {
         VStack(spacing: 14) {
-            Image(systemName: "lock.trianglebadge.exclamationmark").font(.system(size: 40))
-            Text("Inferoid could not open your encrypted notes").font(.title2)
+            Image(systemName: state.needsPermission ? "lock.shield" : "lock.trianglebadge.exclamationmark")
+                .font(.system(size: 40))
+            Text(state.needsPermission ? "One step to unlock your notes" : "Inferoid could not open your encrypted notes")
+                .font(.title2)
             Text(state.error ?? "").foregroundStyle(.secondary).multilineTextAlignment(.center)
             Text("Inferoid will not save anything unencrypted.").font(.callout)
             HStack {
-                Button("Retry") { Vault.openAtLaunch() }.keyboardShortcut(.defaultAction)
+                if state.needsPermission {
+                    Button("Continue") { Vault.allowKeychainWindow = true; Vault.openAtLaunch() }
+                        .keyboardShortcut(.defaultAction)
+                    Button("Retry") { Vault.openAtLaunch() }
+                } else {
+                    Button("Retry") { Vault.openAtLaunch() }.keyboardShortcut(.defaultAction)
+                }
                 Button("Quit") { NSApp.terminate(nil) }
             }
         }

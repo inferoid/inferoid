@@ -2,6 +2,8 @@
 # Release builds only: sign build/Inferoid.app with the Developer ID certificate (hardened runtime), have Apple notarize it,
 # staple the ticket, and write build/Inferoid.zip. Runs in GitHub Actions on notes-v* tags.
 # Needs: DEVELOPER_ID_P12 (base64 .p12), DEVELOPER_ID_P12_PASSWORD, NOTARY_KEY_P8 (base64 .p8), NOTARY_KEY_ID, NOTARY_ISSUER_ID.
+# Optional: DEVELOPER_ID_PROFILE (base64 Developer ID provisioning profile for ai.inferoid.notes). With it the app gets
+# the data protection Keychain (keychain-access-groups), so macOS never asks for the login password to unlock the vault.
 set -euo pipefail
 cd "$(dirname "$0")/build"
 APP=Inferoid.app; W=$(mktemp -d); KC="$W/signing.keychain-db"; KCPW=$(uuidgen)
@@ -20,6 +22,15 @@ ID=$(security find-identity -v -p codesigning "$KC" | grep -o 'Developer ID Appl
 echo "Signing as: $ID"
 
 ENT=../Inferoid.entitlements
+if [ -n "${DEVELOPER_ID_PROFILE:-}" ]; then
+  echo "$DEVELOPER_ID_PROFILE" | base64 --decode > "$APP/Contents/embedded.provisionprofile"
+  TEAM=$(security cms -D -i "$APP/Contents/embedded.provisionprofile" | plutil -extract TeamIdentifier.0 raw -)
+  ENT="$W/release.entitlements"; cp ../Inferoid.entitlements "$ENT"
+  plutil -insert com.apple.application-identifier -string "$TEAM.ai.inferoid.notes" "$ENT"
+  plutil -insert com.apple.developer.team-identifier -string "$TEAM" "$ENT"
+  plutil -insert keychain-access-groups -json "[\"$TEAM.ai.inferoid.notes\"]" "$ENT"
+  echo "Provisioning profile embedded (team $TEAM): data protection Keychain on"
+fi
 codesign --force --options runtime --timestamp --entitlements "$ENT" --sign "$ID" --keychain "$KC" "$APP/Contents/MacOS/InferoidNotes"
 codesign --force --options runtime --timestamp --entitlements "$ENT" --sign "$ID" --keychain "$KC" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"

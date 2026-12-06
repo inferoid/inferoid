@@ -211,7 +211,7 @@ final class ModelUpdater: ObservableObject {
         // Newest installer first (it carries the new pinned revision), then the install itself. A login shell finds
         // uv and the inferoid command where `uv tool install` put them.
         let command = "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; " +
-            "(uv tool upgrade inferoid || true) && inferoid add brain"
+            "(uv tool upgrade --reinstall inferoid || true) && inferoid add brain"
         let status: Int32 = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = Process()
