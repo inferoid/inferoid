@@ -27,7 +27,7 @@ final class FeatureRequestStore: ObservableObject {
     /// Static 16-hex-char voter ID derived locally from SHA-256(hardwareUUID + salt).
     /// The raw hardware UUID never leaves this Mac.
     let memberID: String = {
-        if let uuid = Self.hardwareUUID() {
+        if let uuid = FeatureRequestStore.hardwareUUID() {
             let digest = SHA256.hash(data: Data((uuid + "inferoid-vote-v1").utf8))
             return digest.map { String(format: "%02X", $0) }.joined().prefix(16).description
         }
