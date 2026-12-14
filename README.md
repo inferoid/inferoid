@@ -2,7 +2,7 @@
 
 **Meeting notes and a private assistant, written by an AI model that runs on your Mac.**
 
-Inferoid records your calls, writes the notes when you hang up (summary, decisions, action items, open questions) and answers questions across all your past meetings, citing the meeting. The model runs on your Mac, inside a macOS sandbox with no internet access.
+Inferoid records your calls, writes the notes when you hang up (summary, decisions, action items, open questions) and answers questions across all your past meetings, citing the meeting. The model runs on your Mac, inside a macOS sandbox with no internet access. Optional web search (off by default) sends only the search words
 
 Measured on a 24 GB M4 Mac mini: notes are ready **23–52 s** after a 6–41 minute meeting, and chat's first word comes in **0.6–7.4 s** (20 questions over 8 meeting records).
 
