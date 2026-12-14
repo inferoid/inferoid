@@ -141,10 +141,14 @@ final class FeatureRequestStore: ObservableObject {
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            struct CreateRes: Decodable { let item: FeatureRequestItem }
+            struct CreateRes: Decodable { let item: FeatureRequestItem; let pending: Bool? }
             let res = try JSONDecoder().decode(CreateRes.self, from: data)
-            items.insert(res.item, at: 0)
-            errorText = nil
+            if res.pending == true {
+                errorText = "Thanks! Your suggestion was sent for review and will appear once approved."
+            } else {
+                items.insert(res.item, at: 0)
+                errorText = nil
+            }
             return true
         } catch {
             errorText = "Couldn't send your request right now. Check your connection and try again."
