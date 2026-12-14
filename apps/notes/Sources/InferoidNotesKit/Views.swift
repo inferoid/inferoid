@@ -5,7 +5,7 @@ import SwiftUI
 /// extension's tab.
 enum Pane: Hashable {
     case home, meetings, newChat, live
-    case library, travels, journal, routines
+    case library, travels, journal, routines, featureRequests
     case content(BrainSourceKind, String)
     case projects, reflection
     case brainOrbit, brainPromises, brainChanges
@@ -47,7 +47,7 @@ public struct MainView: View {
             if InferoidExtensions.builtInSidebar?.contains(.travels) != false { Label("Travels", systemImage: "airplane").tag(Pane.travels) }
             if InferoidExtensions.builtInSidebar?.contains(.journal) != false { Label("Journal", systemImage: "book.pages").tag(Pane.journal) }
             if InferoidExtensions.builtInSidebar?.contains(.projects) != false { Label("Projects", systemImage: "folder").tag(Pane.projects) }
-            if InferoidExtensions.builtInSidebar?.contains(.routines) != false { Label("Routines", systemImage: "repeat").tag(Pane.routines) }
+            Label("Feature Requests", systemImage: "lightbulb").tag(Pane.featureRequests)
         }
     }
 
@@ -64,6 +64,7 @@ public struct MainView: View {
             case .projects: ProjectsView(pane: $pane)
             case .reflection: WeeklyReflectionView()
             case .routines: RoutinesView()
+            case .featureRequests: FeatureRequestsView()
             case .brainOrbit: BrainOrbitView(pane: $pane)
             case .brainPromises: BrainPromisesView(pane: $pane)
             case .brainChanges: BrainChangesView(pane: $pane)
