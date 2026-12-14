@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import IOKit
 import SwiftUI
 
 struct FeatureRequestItem: Identifiable, Codable, Equatable {
@@ -22,17 +24,34 @@ final class FeatureRequestStore: ObservableObject {
     @Published var loading = false
     @Published var errorText: String?
 
+    /// Static 16-hex-char voter ID derived locally from SHA-256(hardwareUUID + salt).
+    /// The raw hardware UUID never leaves this Mac.
     let memberID: String = {
+        if let uuid = Self.hardwareUUID() {
+            let digest = SHA256.hash(data: Data((uuid + "inferoid-vote-v1").utf8))
+            return digest.map { String(format: "%02X", $0) }.joined().prefix(16).description
+        }
         let key = "featureRequests.memberID"
         if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty {
             return saved
         }
-        let fresh = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(6)).uppercased()
+        let fresh = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)).uppercased()
         UserDefaults.standard.set(fresh, forKey: key)
         return fresh
     }()
 
-    var authorLabel: String { "Member \(memberID)" }
+    var shortID: String { String(memberID.prefix(6)) }
+    var authorLabel: String { "Member \(shortID)" }
+
+    nonisolated private static func hardwareUUID() -> String? {
+        let entry = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        guard entry != 0 else { return nil }
+        defer { IOObjectRelease(entry) }
+        guard let value = IORegistryEntryCreateCFProperty(entry, kIOPlatformUUIDKey as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+            return nil
+        }
+        return (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     func load() async {
         loading = true
@@ -53,28 +72,56 @@ final class FeatureRequestStore: ObservableObject {
         }
     }
 
-    func toggleVote(_ item: FeatureRequestItem) async {
+    func toggleVote(_ item: FeatureRequestItem, email: String = "", xHandle: String = "", linkedin: String = "") async -> Bool {
+        let prevVoted = item.voted
+        let prevVotes = item.votes
         if let idx = items.firstIndex(where: { $0.id == item.id }) {
             items[idx].voted.toggle()
-            items[idx].votes += items[idx].voted ? 1 : -1
+            items[idx].votes = max(0, items[idx].votes + (items[idx].voted ? 1 : -1))
         }
-        guard let url = URL(string: "\(Self.baseURL)/vote") else { return }
+        guard let url = URL(string: "\(Self.baseURL)/vote") else { return false }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: String] = ["id": item.id, "member": memberID]
+        var body: [String: Any] = ["id": item.id, "member": memberID]
+        if !email.isEmpty || !xHandle.isEmpty || !linkedin.isEmpty {
+            body["contact"] = [
+                "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
+                "x": xHandle.trimmingCharacters(in: .whitespacesAndNewlines),
+                "linkedin": linkedin.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+        }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code != 200 {
+                if let idx = items.firstIndex(where: { $0.id == item.id }) {
+                    items[idx].voted = prevVoted
+                    items[idx].votes = prevVotes
+                }
+                if let err = try? JSONDecoder().decode([String: String].self, from: data), let msg = err["error"] {
+                    errorText = msg
+                } else {
+                    errorText = "Couldn't save your vote right now. Try again shortly."
+                }
+                return false
+            }
             struct VoteRes: Decodable { let id: String; let votes: Int; let voted: Bool }
             let res = try JSONDecoder().decode(VoteRes.self, from: data)
             if let idx = items.firstIndex(where: { $0.id == res.id }) {
                 items[idx].votes = res.votes
                 items[idx].voted = res.voted
             }
+            errorText = nil
+            return true
         } catch {
+            if let idx = items.firstIndex(where: { $0.id == item.id }) {
+                items[idx].voted = prevVoted
+                items[idx].votes = prevVotes
+            }
             errorText = "Couldn't save your vote right now. Try again shortly."
+            return false
         }
     }
 
@@ -126,6 +173,7 @@ struct FeatureRequestsView: View {
     @State private var tab: Tab = .top
     @State private var search = ""
     @State private var showingNew = false
+    @State private var socialVoteItem: FeatureRequestItem?
 
     private var filtered: [FeatureRequestItem] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -148,7 +196,7 @@ struct FeatureRequestsView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Feature Requests").font(.title2.bold())
-                    Text("Vote on what we build next. Only your vote or suggestion leaves this Mac.")
+                    Text("Vote on what we build next · Your ID: \(store.authorLabel) (hashed locally, stays on this Mac)")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -189,7 +237,11 @@ struct FeatureRequestsView: View {
                     LazyVStack(spacing: 10) {
                         ForEach(filtered) { item in
                             FeatureRequestCard(item: item) {
-                                Task { await store.toggleVote(item) }
+                                if item.id == "social" && !item.voted {
+                                    socialVoteItem = item
+                                } else {
+                                    Task { _ = await store.toggleVote(item) }
+                                }
                             }
                         }
                         if filtered.isEmpty {
@@ -210,6 +262,13 @@ struct FeatureRequestsView: View {
             NewFeatureRequestSheet { title, desc, kind in
                 let ok = await store.submit(title: title, description: desc, kind: kind)
                 if ok { showingNew = false }
+                return ok
+            }
+        }
+        .sheet(item: $socialVoteItem) { item in
+            SocialEarlyAccessSheet { email, xHandle, linkedin in
+                let ok = await store.toggleVote(item, email: email, xHandle: xHandle, linkedin: linkedin)
+                if ok { socialVoteItem = nil }
                 return ok
             }
         }
@@ -272,6 +331,47 @@ private struct FeatureRequestCard: View {
         .padding(14)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+}
+
+private struct SocialEarlyAccessSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var email = ""
+    @State private var xHandle = ""
+    @State private var linkedin = ""
+    @State private var submitting = false
+    let onSubmit: (String, String, String) async -> Bool
+
+    private var hasContact: Bool {
+        !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        !xHandle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        !linkedin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Join Social Early Access").font(.title3.bold())
+            Text("Social is invite-only at launch so we can keep spam out. Leave at least one way to reach you (never linked to your Brain or notes).")
+                .font(.subheadline).foregroundStyle(.secondary)
+            TextField("Email (optional)", text: $email).textFieldStyle(.roundedBorder)
+            TextField("X handle (e.g. @you, optional)", text: $xHandle).textFieldStyle(.roundedBorder)
+            TextField("LinkedIn URL (optional)", text: $linkedin).textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button(submitting ? "Sending…" : "Vote & Join") {
+                    submitting = true
+                    Task {
+                        _ = await onSubmit(email, xHandle, linkedin)
+                        submitting = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(submitting || !hasContact)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
     }
 }
 
