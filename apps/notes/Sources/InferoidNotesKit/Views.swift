@@ -1339,7 +1339,6 @@ private struct GetStartedCard: View {
                  done: hasPeople, action: "Orbit", run: { pane = .brainOrbit }),
             Step(id: "library", title: "Add a book, article or video", detail: "Paste a link; the Brain learns what you read and watch.",
                  done: hasLibrary, action: "Library", run: { pane = .library }),
-            Step(id: "email", title: "Connect email", detail: "Coming soon.", done: false, action: nil, run: nil),
         ]
     }
 
