@@ -35,6 +35,7 @@ public struct MainView: View {
     @EnvironmentObject var rec: Recorder
     @ObservedObject private var chats = ChatStore.shared
     @State private var pane: Pane? = .home
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var renaming: UUID?
     @State private var renameText = ""
 
@@ -96,7 +97,7 @@ public struct MainView: View {
     }
 
     public var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             List(selection: $pane) {
                 if InferoidExtensions.builtInSidebar?.contains(.home) != false { Label("Home", systemImage: "house").tag(Pane.home) }
                 if InferoidExtensions.builtInSidebar?.contains(.meetings) != false { Label("Meetings", systemImage: "person.2.wave.2").tag(Pane.meetings) }
@@ -171,7 +172,9 @@ public struct MainView: View {
             }
         } detail: {
             detailView(for: pane ?? .home)
+                .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .navigationSplitViewStyle(.balanced)
         .toolbar {
             // Starting a meeting lives on Home and in the menu bar; the toolbar only offers Stop while recording.
             if rec.isRecording {
