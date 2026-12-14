@@ -31,10 +31,10 @@ HF_REPOS = {  # model -> (Hugging Face repo, pinned revision)
 APP_NAME = "Inferoid.app"
 OLD_APP_NAMES = ["Inferoid Notes.app"]  # before 0.6.0
 PORT = 8090
-LLAMA_RELEASE_TAG = "b13023"  # first release with Qwen4 (hybrid linear attention + per-layer table)
+LLAMA_RELEASE_TAG = "b13171"  # includes Qwen4 PLE conv change (PR #34164) and verified MTP speedups on M4
 LLAMA_ARCHIVE = f"llama-{LLAMA_RELEASE_TAG}-bin-macos-arm64.tar.gz"
 LLAMA_RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}"
-LLAMA_ARCHIVE_SHA256 = "aa01858e84cb7fd320f0f99283acdccc39e715d3b49c3fc3c93649bfb1ed76a4"
+LLAMA_ARCHIVE_SHA256 = "2aabc6be47f7287c30c734c6af2118a765b8e1db17bde84af3a34c134561d84b"
 LLAMA_REPO = "unsloth/gemma-4-E4B-it-GGUF"
 LLAMA_REVISION = "bfc15c382204943c3a8fff0c750b94ae2364d7a3"
 LLAMA_BASE = "gemma-4-E4B-it-Q4_K_M.gguf"
@@ -44,15 +44,18 @@ LLAMA_BASE_SHA256 = "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1
 # Measured on a 24 GB M4: fits idle and during a call, 31 tok/s; a chat question after records already in the prompt
 # cache starts in about 0.3 s. Its 11.5 GB per-layer table stays in CPU memory (-ot), and context checkpoints let
 # llama-server reuse the records of a hybrid linear-attention model instead of reading them again.
-QWEN4_REPO, QWEN4_REVISION = "unsloth/Qwen4-35B-A3B-GGUF", "85a51187d937d87d799be9a10fa30732ee31432c"
+QWEN4_REPO, QWEN4_REVISION = "unsloth/Qwen4-35B-A3B-GGUF", "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
 QWEN4_URL = f"https://huggingface.co/{QWEN4_REPO}/resolve/{QWEN4_REVISION}/UD-IQ2_M"
 QWEN4_FILES = [  # (file, sha256); llama-server finds part 2 next to part 1
-    ("Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf", "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"),
+    ("Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf", "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd"),
     ("Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf", "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
 ]
 QWEN4_GB = 26.6
 QWEN4_SERVER_ARGS = ["-ot", "per_layer_token_embd=CPU", "-ngl", "999", "-fa", "on", "--jinja",
-                     "--ctx-checkpoints", "32", "--checkpoint-min-step", "256"]
+                     "--ctx-checkpoints", "8", "--checkpoint-min-step", "1024", "--cache-ram", "0",
+                     "--no-context-shift", "--reasoning", "off",
+                     "--spec-type", "draft-mtp", "--spec-draft-n-max", "6", "--spec-draft-p-min", "0.65",
+                     "--lora-init-without-apply"]
 # (model, minimum RAM GB, download GB, what to expect). Measured on 23 held-out calls, judged by two independent models.
 MODELS = [
     ("inferoid-notes-e4b", 16, 3.9, "our best notes model: about as few mistakes as a frontier cloud model, ~40 s per call on a 24 GB M4"),
